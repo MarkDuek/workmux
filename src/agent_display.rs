@@ -63,6 +63,11 @@ pub fn extract_project_name(path: &Path) -> String {
         if git_path.is_dir()
             && let Some(name) = ancestor.file_name()
         {
+            if let Some(parent) = ancestor.parent().and_then(Path::file_name)
+                && let Some(project) = parent.to_string_lossy().strip_suffix("__worktrees")
+            {
+                return project.to_string();
+            }
             return name.to_string_lossy().to_string();
         }
 
@@ -388,6 +393,15 @@ mod tests {
 
         let worktree_path = project_dir.join(".worktrees").join("fix-bug");
         assert_eq!(extract_project_name(&worktree_path), "myproject");
+    }
+
+    #[test]
+    fn test_extract_project_name_primary_in_worktrees() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let main = temp.path().join("myproject__worktrees/main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        assert_eq!(extract_project_name(&main.join("src")), "myproject");
     }
 
     #[test]
