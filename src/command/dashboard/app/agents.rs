@@ -31,6 +31,20 @@ fn should_close_after_jump(mux_exits_on_jump: bool, close_on_jump: bool) -> bool
 }
 
 impl App {
+    pub(crate) fn agent_columns_metadata(&self, agent: &AgentPane) -> (String, String, String) {
+        let harness = super::opencode_metadata::harness(agent).unwrap_or_default();
+        let session = super::opencode_metadata::for_pane(agent, &self.opencode_metadata);
+        (
+            harness,
+            session
+                .and_then(|session| session.model.clone())
+                .unwrap_or_default(),
+            session
+                .and_then(|session| session.agent.clone())
+                .unwrap_or_default(),
+        )
+    }
+
     /// Apply name and stale filters to the cached agent list, sort, and restore selection.
     /// This is fast (in-memory only) and safe to call on every filter keystroke.
     pub fn apply_filters(&mut self) {

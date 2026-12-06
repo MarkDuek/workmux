@@ -146,6 +146,9 @@ struct AgentRowData {
     jump_key: String,
     project: String,
     worktree_display: String,
+    harness: String,
+    model: String,
+    agent: String,
     worktree_base: String,
     worktree_suffix: String,
     is_main: bool,
@@ -166,6 +169,9 @@ struct AgentRowData {
 struct AgentColumnWidths {
     project: u16,
     worktree: u16,
+    harness: u16,
+    model: u16,
+    agent: u16,
     machine: u16,
     git: u16,
     pr: u16,
@@ -208,6 +214,9 @@ fn agent_cell(column: AgentColumn, row: &AgentRowData, palette: &ThemePalette) -
             Cell::from(row.jump_key.clone()).style(Style::default().fg(palette.keycap))
         }
         AgentColumn::Project => Cell::from(row.project.clone()),
+        AgentColumn::Harness => Cell::from(row.harness.clone()),
+        AgentColumn::Model => Cell::from(row.model.clone()),
+        AgentColumn::Agent => Cell::from(row.agent.clone()),
         AgentColumn::Worktree => {
             let worktree_style = format::make_row_style(row.is_current, row.is_main, palette);
             // Worktree name with dimmed pane suffix
@@ -283,9 +292,12 @@ fn agent_column_constraints(
             AgentColumn::Number => Constraint::Length(2), // jump key
             AgentColumn::Project => Constraint::Length(widths.project), // auto-sized
             AgentColumn::Worktree => Constraint::Length(widths.worktree), // auto-sized
+            AgentColumn::Harness => Constraint::Length(widths.harness),
+            AgentColumn::Model => Constraint::Length(widths.model),
+            AgentColumn::Agent => Constraint::Length(widths.agent),
             AgentColumn::Machine => Constraint::Length(widths.machine), // auto-sized
-            AgentColumn::Git => Constraint::Length(widths.git), // auto-sized
-            AgentColumn::Pr => Constraint::Length(widths.pr), // auto-sized
+            AgentColumn::Git => Constraint::Length(widths.git),         // auto-sized
+            AgentColumn::Pr => Constraint::Length(widths.pr),           // auto-sized
             AgentColumn::PrTitle if index == last_column => Constraint::Fill(1),
             AgentColumn::PrTitle => Constraint::Length(widths.pr_title),
             AgentColumn::PrIssues if index == last_column => Constraint::Fill(1),
@@ -322,6 +334,9 @@ fn build_agent_table(
             AgentColumn::Number => format::ResourceHeaderCell::Plain("#"),
             AgentColumn::Project => format::ResourceHeaderCell::Plain("Project"),
             AgentColumn::Worktree => format::ResourceHeaderCell::Plain("Worktree"),
+            AgentColumn::Harness => format::ResourceHeaderCell::Plain("Harness"),
+            AgentColumn::Model => format::ResourceHeaderCell::Plain("Model"),
+            AgentColumn::Agent => format::ResourceHeaderCell::Plain("Agent"),
             AgentColumn::Machine => format::ResourceHeaderCell::Plain("Machine"),
             AgentColumn::Git => format::ResourceHeaderCell::Git,
             AgentColumn::Pr => format::ResourceHeaderCell::Pr,
@@ -426,6 +441,7 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
 
             let project = App::extract_project_name(agent);
             let (worktree_name, is_main) = app.extract_worktree_name(agent);
+            let (harness, model, agent_profile) = app.agent_columns_metadata(agent);
             // Check if this agent corresponds to the current working directory.
             // Try canonicalized comparison first (handles symlinks), fall back to direct comparison.
             let is_current = app.current_worktree.as_ref().is_some_and(|cwd| {
@@ -500,6 +516,9 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
                 jump_key,
                 project,
                 worktree_display,
+                harness,
+                model,
+                agent: agent_profile,
                 worktree_base,
                 worktree_suffix,
                 is_main,
@@ -535,6 +554,10 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|r| r.worktree_display.clone())
         .collect();
     let max_worktree_width = format::calc_column_width(&worktree_names, 8, 25, 1);
+    let width_for = |values: Vec<String>, min, max| format::calc_column_width(&values, min, max, 1);
+    let harness_width = width_for(row_data.iter().map(|r| r.harness.clone()).collect(), 7, 15);
+    let model_width = width_for(row_data.iter().map(|r| r.model.clone()).collect(), 5, 22);
+    let agent_width = width_for(row_data.iter().map(|r| r.agent.clone()).collect(), 5, 14);
 
     let machines: Vec<String> = row_data.iter().map(|r| r.machine.clone()).collect();
     let max_machine_width = format::calc_column_width(&machines, 7, 20, 1);
@@ -584,6 +607,9 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
     let widths = AgentColumnWidths {
         project: max_project_width,
         worktree: max_worktree_width,
+        harness: harness_width,
+        model: model_width,
+        agent: agent_width,
         machine: max_machine_width,
         git: max_git_width as u16,
         pr: max_pr_width as u16,
@@ -979,6 +1005,9 @@ mod tests {
             jump_key: "1".to_string(),
             project: "proj".to_string(),
             worktree_display: "wt".to_string(),
+            harness: "OpenCode".to_string(),
+            model: "gpt-6-sol".to_string(),
+            agent: "build".to_string(),
             worktree_base: "wt".to_string(),
             worktree_suffix: String::new(),
             is_main: false,
@@ -1005,6 +1034,9 @@ mod tests {
             AgentColumnWidths {
                 project: 8,
                 worktree: 9,
+                harness: 12,
+                model: 14,
+                agent: 8,
                 machine: 8,
                 git: 6,
                 pr: 5,
@@ -1021,7 +1053,7 @@ mod tests {
             },
         );
 
-        let width = 80u16;
+        let width = 160u16;
         let mut terminal = Terminal::new(TestBackend::new(width, 4)).unwrap();
         terminal
             .draw(|f| f.render_stateful_widget(table, f.area(), &mut TableState::default()))
@@ -1132,6 +1164,9 @@ mod tests {
         AgentColumnWidths {
             project: 8,
             worktree: 9,
+            harness: 12,
+            model: 14,
+            agent: 8,
             machine: 8,
             git: 6,
             pr: 5,
@@ -1215,7 +1250,7 @@ mod tests {
     fn agents_table_header_follows_column_order() {
         assert_eq!(
             render_line(&local_default_columns(), 0),
-            "#  Project  Worktree  Git    PR    Status   Time       Title"
+            "#  Project  Worktree  Harness      Model          Agent    Git    PR    Status   Time       Title"
         );
         assert_eq!(
             render_line(&REORDERED, 0),
@@ -1227,9 +1262,16 @@ mod tests {
     fn agents_table_rows_follow_column_order() {
         assert_eq!(
             render_line(&local_default_columns(), 1),
-            "1  proj     wt        +1     #7    work     00:42      the title"
+            "1  proj     wt        OpenCode     gpt-6-sol      build    +1     #7    work     00:42      the title"
         );
         assert_eq!(render_line(&REORDERED, 1), "the title    work     1  proj");
+    }
+
+    #[test]
+    fn metadata_columns_follow_configured_order() {
+        let columns = [AgentColumn::Agent, AgentColumn::Harness, AgentColumn::Model];
+        assert_eq!(render_line(&columns, 0), "Agent    Harness      Model");
+        assert_eq!(render_line(&columns, 1), "build    OpenCode     gpt-6-sol");
     }
 
     #[test]
@@ -1286,11 +1328,11 @@ mod tests {
         let columns = visible_columns(&crate::config::DEFAULT_AGENT_COLUMNS, true, true);
         assert_eq!(
             render_line(&columns, 0),
-            "#  Project  Worktree  Machine  Git    PR    Status   Time       Title"
+            "#  Project  Worktree  Harness      Model          Agent    Machine  Git    PR    Status   Time       Title"
         );
         assert_eq!(
             render_line(&columns, 1),
-            "1  proj     wt        devbox   +1     #7    work     00:42      the title"
+            "1  proj     wt        OpenCode     gpt-6-sol      build    devbox   +1     #7    work     00:42      the title"
         );
     }
 

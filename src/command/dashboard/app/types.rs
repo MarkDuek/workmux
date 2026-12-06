@@ -15,6 +15,8 @@ use super::super::diff::DiffView;
 pub enum AppEvent {
     /// Terminal input event (from dedicated input thread)
     Terminal(crossterm::event::Event),
+    /// OpenCode profile/model metadata for local live panes.
+    OpenCodeMetadata(super::opencode_metadata::Metadata),
     /// Git status update for a worktree path
     GitStatus(PathBuf, GitStatus),
     /// GitHub status update for a repo root

@@ -4,6 +4,7 @@ mod agents;
 mod appearance;
 mod background;
 mod events;
+mod opencode_metadata;
 mod preview;
 mod types;
 mod worktrees;
@@ -46,6 +47,9 @@ pub struct App {
     all_agents: Vec<AgentPane>,
     /// Latest live pane snapshot from refresh(), used for backend-direct captures
     live_panes: HashMap<String, LivePaneInfo>,
+    opencode_metadata: opencode_metadata::Metadata,
+    last_opencode_fetch: std::time::Instant,
+    is_opencode_fetching: Arc<AtomicBool>,
     pub table_state: TableState,
     /// Track the selected item by pane_id to preserve selection across reorders
     selected_pane_id: Option<String>,
@@ -256,6 +260,9 @@ impl App {
             agents: Vec::new(),
             all_agents: Vec::new(),
             live_panes: HashMap::new(),
+            opencode_metadata: HashMap::new(),
+            last_opencode_fetch: std::time::Instant::now() - Duration::from_secs(60),
+            is_opencode_fetching: Arc::new(AtomicBool::new(false)),
             table_state: TableState::default(),
             selected_pane_id: None,
             current_worktree,
@@ -449,6 +456,33 @@ impl App {
         // Apply session scope filter after caching repo roots
         self.scope_mode
             .retain_agents(&mut self.all_agents, self.launch_session.as_deref());
+
+        if self.active_tab == DashboardTab::Agents
+            && self.last_opencode_fetch.elapsed() >= Duration::from_secs(60)
+        {
+            let paths: HashSet<_> = self
+                .all_agents
+                .iter()
+                .filter(|agent| {
+                    agent.remote.is_none()
+                        && opencode_metadata::harness(agent).as_deref() == Some("OpenCode")
+                })
+                .map(|agent| agent.path.clone())
+                .collect();
+            if !paths.is_empty()
+                && !self
+                    .is_opencode_fetching
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.last_opencode_fetch = std::time::Instant::now();
+                let tx = self.event_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(AppEvent::OpenCodeMetadata(opencode_metadata::fetch(
+                        paths.into_iter().collect(),
+                    )));
+                });
+            }
+        }
 
         // Trigger background git status fetch every 5 seconds
         if self.last_git_fetch.elapsed() >= Duration::from_secs(5) {

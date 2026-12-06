@@ -268,7 +268,7 @@ pub struct DashboardConfig {
 
     /// Columns of the agents table, in display order. Columns left out of the
     /// list are not rendered.
-    /// Default: number, project, worktree, machine, git, pr, status, time, title.
+    /// Default: number, project, worktree, harness, model, agent, machine, git, pr, status, time, title.
     pub agent_columns: Option<Vec<AgentColumn>>,
 
     /// Columns of the worktree table, in display order. Omit a column to hide it.
@@ -307,6 +307,12 @@ pub enum AgentColumn {
     Project,
     /// Worktree name, with a pane suffix for multi-pane windows.
     Worktree,
+    /// CLI tool running in the pane (e.g. OpenCode or Claude).
+    Harness,
+    /// Model selected for the live session, when known.
+    Model,
+    /// Harness-native profile selected for the live session (e.g. build or plan).
+    Agent,
     /// Remote the agent runs on, or `local`. Rendered only while at least one
     /// agent is remote.
     Machine,
@@ -332,10 +338,13 @@ pub enum AgentColumn {
 }
 
 /// Columns used when the config does not set `dashboard.agent_columns`.
-pub const DEFAULT_AGENT_COLUMNS: [AgentColumn; 9] = [
+pub const DEFAULT_AGENT_COLUMNS: [AgentColumn; 12] = [
     AgentColumn::Number,
     AgentColumn::Project,
     AgentColumn::Worktree,
+    AgentColumn::Harness,
+    AgentColumn::Model,
+    AgentColumn::Agent,
     AgentColumn::Machine,
     AgentColumn::Git,
     AgentColumn::Pr,
@@ -3918,7 +3927,7 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 #   merge: "!workmux merge"
 #   layout: stacked # or side_by_side (preview left, table right)
 #   preview_size: 60
-#   agent_columns: [number, project, worktree, git, pr, status, time, title]
+#   agent_columns: [number, project, worktree, harness, model, agent, git, pr, status, time, title]
 #   worktree_columns: [number, project, worktree, git, pr, mux, age, agent]
 #   sort_mode: priority
 #   close_on_jump: true
@@ -4296,6 +4305,9 @@ mod tests {
                 AgentColumn::Number,
                 AgentColumn::Project,
                 AgentColumn::Worktree,
+                AgentColumn::Harness,
+                AgentColumn::Model,
+                AgentColumn::Agent,
                 AgentColumn::Machine,
                 AgentColumn::Git,
                 AgentColumn::Pr,
@@ -4309,13 +4321,16 @@ mod tests {
     #[test]
     fn agent_columns_follow_configured_order() {
         let config: Config = serde_yaml::from_str(
-            "dashboard:\n  agent_columns: [title, pr_title, pr_issues, status, number, worktree, git, pr, window, project, time]\n",
+            "dashboard:\n  agent_columns: [title, model, agent, harness, pr_title, pr_issues, status, number, worktree, git, pr, window, project, time]\n",
         )
         .expect("config parses");
         assert_eq!(
             config.dashboard.agent_columns(),
             vec![
                 AgentColumn::Title,
+                AgentColumn::Model,
+                AgentColumn::Agent,
+                AgentColumn::Harness,
                 AgentColumn::PrTitle,
                 AgentColumn::PrIssues,
                 AgentColumn::Status,

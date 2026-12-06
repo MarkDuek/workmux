@@ -19,6 +19,11 @@ impl App {
     pub fn apply_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::Terminal(_) => {} // handled separately in main loop
+            AppEvent::OpenCodeMetadata(metadata) => {
+                self.opencode_metadata = metadata;
+                self.is_opencode_fetching
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
             AppEvent::RemotePreview(pane_id, capture) => {
                 if let Some((_, running)) = &mut self.remote_preview_fetch {
                     *running = false;
