@@ -130,6 +130,7 @@ fn open_row_context(app: &mut App, target: MouseTarget, column: u16, row: u16) -
         return false;
     };
     let (kind, commands) = match app.active_tab {
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills => return false,
         DashboardTab::Agents => {
             app.select_agent(index);
             (RowContextKind::Agent, agent_context_commands())
@@ -250,16 +251,24 @@ fn has_modal(app: &App) -> bool {
 fn activate_target(app: &mut App, target: MouseTarget) -> bool {
     match target {
         MouseTarget::Tab(tab) if tab != app.active_tab => {
-            app.switch_tab();
+            app.select_tab(tab);
             false
         }
         MouseTarget::Row(index) => {
+            if matches!(
+                app.active_tab,
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills
+            ) {
+                app.saved_agent_index = index;
+                return false;
+            }
             let Some(id) = row_id(app, index) else {
                 return false;
             };
             let double_click =
                 register_row_click(&mut app.last_mouse_row_click, id, Instant::now());
             match app.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => {}
                 DashboardTab::Agents => {
                     app.select_agent(index);
                     if double_click {
@@ -301,6 +310,7 @@ fn activate_target(app: &mut App, target: MouseTarget) -> bool {
 
 fn row_id(app: &App, index: usize) -> Option<MouseRowId> {
     match app.active_tab {
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills => None,
         DashboardTab::Agents => app
             .agents
             .get(index)
@@ -348,6 +358,7 @@ fn scroll_target(app: &mut App, target: MouseTarget, down: bool) -> bool {
         }
         MouseTarget::Row(_) | MouseTarget::None | MouseTarget::Tab(_) => {
             match app.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => {}
                 DashboardTab::Agents => {
                     if let Some(index) =
                         scrolled_index(app.table_state.selected(), app.agents.len(), down)
@@ -410,10 +421,19 @@ fn dashboard_target_at(app: &App, column: u16, row: u16) -> MouseTarget {
     }
 
     let offset = match app.active_tab {
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills => {
+            app.saved_agent_table_state.offset()
+        }
         DashboardTab::Agents => app.table_state.offset(),
         DashboardTab::Worktrees => app.worktree_table_state.offset(),
     };
     let count = match app.active_tab {
+        DashboardTab::SavedAgents => crate::agent_homes::root()
+            .and_then(|root| crate::agent_homes::list(&root))
+            .map_or(0, |names| names.len()),
+        DashboardTab::SavedSkills => crate::agent_homes::root()
+            .and_then(|root| crate::agent_homes::skills(&root))
+            .map_or(0, |names| names.len()),
         DashboardTab::Agents => app.agents.len(),
         DashboardTab::Worktrees => app.worktrees.len(),
     };
@@ -440,10 +460,16 @@ fn dashboard_surface_target(
     let (column, row) = position;
     let outer = dashboard_outer_areas(area);
     if row == outer[0].y {
-        if (area.x + 2..area.x + 8).contains(&column) {
+        if (area.x + 2..area.x + 10).contains(&column) {
             return MouseTarget::Tab(DashboardTab::Agents);
         }
-        if (area.x + 11..area.x + 20).contains(&column) {
+        if (area.x + 13..area.x + 19).contains(&column) {
+            return MouseTarget::Tab(DashboardTab::SavedAgents);
+        }
+        if (area.x + 22..area.x + 28).contains(&column) {
+            return MouseTarget::Tab(DashboardTab::SavedSkills);
+        }
+        if (area.x + 31..area.x + 40).contains(&column) {
             return MouseTarget::Tab(DashboardTab::Worktrees);
         }
     }
@@ -468,6 +494,12 @@ fn dashboard_surface_target(
 }
 
 fn dashboard_footer_target(app: &App, column: u16) -> MouseTarget {
+    if matches!(
+        app.active_tab,
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills
+    ) {
+        return MouseTarget::None;
+    }
     if column >= app.terminal_area.right().saturating_sub(FOOTER_HELP_WIDTH) {
         return MouseTarget::Action(Action::ShowHelp);
     }
@@ -502,6 +534,7 @@ fn dashboard_footer_target(app: &App, column: u16) -> MouseTarget {
 
     let footer = dashboard_outer_areas(app.terminal_area)[2];
     match app.active_tab {
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills => MouseTarget::None,
         DashboardTab::Agents if remote_tip_may_show(app) => {
             agent_footer_target_with_tip(footer, agent_footer_items(app), column)
         }
@@ -614,7 +647,7 @@ fn agent_footer_items(app: &App) -> Vec<FooterItem> {
         ));
     }
     items.extend([
-        FooterItem::action("Tab Worktrees", Action::SwitchTab),
+        FooterItem::action("Tab Agents", Action::SwitchTab),
         FooterItem::action("q Quit", Action::Quit),
     ]);
     items
@@ -641,7 +674,7 @@ fn worktree_footer_items(app: &App) -> Vec<FooterItem> {
         ));
     }
     items.extend([
-        FooterItem::action("Tab Agents", Action::SwitchTab),
+        FooterItem::action("Tab Sessions", Action::SwitchTab),
         FooterItem::action("q Quit", Action::Quit),
     ]);
     items
@@ -853,7 +886,15 @@ mod tests {
             MouseTarget::Tab(DashboardTab::Agents)
         );
         assert_eq!(
-            dashboard_surface_target(area, true, 40, DashboardLayout::Stacked, 7, 20, (12, 0)),
+            dashboard_surface_target(area, true, 40, DashboardLayout::Stacked, 7, 20, (14, 0)),
+            MouseTarget::Tab(DashboardTab::SavedAgents)
+        );
+        assert_eq!(
+            dashboard_surface_target(area, true, 40, DashboardLayout::Stacked, 7, 20, (23, 0)),
+            MouseTarget::Tab(DashboardTab::SavedSkills)
+        );
+        assert_eq!(
+            dashboard_surface_target(area, true, 40, DashboardLayout::Stacked, 7, 20, (32, 0)),
             MouseTarget::Tab(DashboardTab::Worktrees)
         );
         assert_eq!(

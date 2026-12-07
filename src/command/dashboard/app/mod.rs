@@ -43,6 +43,11 @@ pub struct App {
     /// The multiplexer backend
     pub mux: Arc<dyn Multiplexer>,
     pub agents: Vec<AgentPane>,
+    pub new_agent: Option<NewAgent>,
+    pub new_skill: Option<NewSkill>,
+    pub saved_agent_index: usize,
+    pub saved_agent_table_state: TableState,
+    pub editor_path: Option<PathBuf>,
     /// Full agent list before name/stale filtering (populated by refresh())
     all_agents: Vec<AgentPane>,
     /// Latest live pane snapshot from refresh(), used for backend-direct captures
@@ -258,6 +263,11 @@ impl App {
             terminal_area: Rect::default(),
             mux,
             agents: Vec::new(),
+            new_agent: None,
+            new_skill: None,
+            saved_agent_index: 0,
+            saved_agent_table_state: TableState::default(),
+            editor_path: None,
             all_agents: Vec::new(),
             live_panes: HashMap::new(),
             opencode_metadata: HashMap::new(),
@@ -517,6 +527,7 @@ impl App {
     pub(crate) fn keymap_context(&self) -> Context {
         match &self.view_mode {
             ViewMode::Dashboard => match self.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => Context::DashboardNormal,
                 DashboardTab::Agents => {
                     if self.filter_active {
                         Context::DashboardFilter

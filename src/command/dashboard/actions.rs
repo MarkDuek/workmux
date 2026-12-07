@@ -116,6 +116,22 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         app.report_detached(&remote);
         return false;
     }
+    if matches!(
+        app.active_tab,
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills
+    ) {
+        return match action {
+            Action::SwitchTab => {
+                app.switch_tab();
+                false
+            }
+            Action::Quit => {
+                app.should_quit = true;
+                false
+            }
+            _ => false,
+        };
+    }
     match action {
         // Global
         Action::ShowHelp => {
@@ -124,6 +140,7 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::Quit => {
             match app.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
                 DashboardTab::Agents => {
                     if !app.filter_text.is_empty() {
                         app.filter_text.clear();
@@ -303,6 +320,7 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         // Filter mode (tab-aware)
         Action::EnterFilterMode => {
             match app.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
                 DashboardTab::Agents => app.filter_active = true,
                 DashboardTab::Worktrees => app.worktree_filter_active = true,
             }
@@ -310,6 +328,7 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::AcceptFilter => {
             match app.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
                 DashboardTab::Agents => app.filter_active = false,
                 DashboardTab::Worktrees => app.worktree_filter_active = false,
             }
@@ -317,6 +336,7 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::ClearFilter => {
             match app.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
                 DashboardTab::Agents => {
                     app.filter_active = false;
                     app.filter_text.clear();
@@ -333,6 +353,7 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::FilterAppendChar(c) => {
             match app.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
                 DashboardTab::Agents => {
                     app.filter_text.push(c);
                     app.apply_filters();
@@ -347,6 +368,7 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::FilterDeleteChar => {
             match app.active_tab {
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
                 DashboardTab::Agents => {
                     app.filter_text.pop();
                     app.apply_filters();

@@ -1,5 +1,6 @@
 mod agent_display;
 mod agent_error;
+mod agent_homes;
 mod agent_identity;
 mod agent_setup;
 mod agent_staleness;

@@ -64,6 +64,51 @@ pub enum DashboardTab {
     #[default]
     Agents,
     Worktrees,
+    SavedAgents,
+    SavedSkills,
+}
+
+pub struct NewAgent {
+    pub name: String,
+    pub role: String,
+    pub step: u8,
+    pub skills: Vec<String>,
+    pub selected: Vec<String>,
+    pub cursor: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct NewSkill {
+    pub name: String,
+    pub description: String,
+    pub step: u8,
+    pub error: Option<String>,
+}
+
+impl DashboardTab {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Agents => Self::SavedAgents,
+            Self::SavedAgents => Self::SavedSkills,
+            Self::SavedSkills => Self::Worktrees,
+            Self::Worktrees => Self::Agents,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::DashboardTab;
+
+    #[test]
+    fn tabs_cycle_through_sessions_agents_and_worktrees() {
+        let tab = DashboardTab::Agents;
+        assert_eq!(tab.next(), DashboardTab::SavedAgents);
+        assert_eq!(tab.next().next(), DashboardTab::SavedSkills);
+        assert_eq!(tab.next().next().next(), DashboardTab::Worktrees);
+        assert_eq!(tab.next().next().next().next(), tab);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

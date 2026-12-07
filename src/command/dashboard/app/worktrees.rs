@@ -230,12 +230,18 @@ impl App {
         self.last_worktree_fetch = std::time::Instant::now() - Duration::from_secs(60);
     }
 
-    /// Switch between Agents and Worktrees tabs
+    /// Switch between sessions, saved agents and worktrees.
     pub fn switch_tab(&mut self) {
-        self.active_tab = match self.active_tab {
-            DashboardTab::Agents => DashboardTab::Worktrees,
-            DashboardTab::Worktrees => DashboardTab::Agents,
-        };
+        let tab = self.active_tab.next();
+        self.select_tab(tab);
+    }
+
+    pub fn select_tab(&mut self, tab: DashboardTab) {
+        if self.active_tab != tab {
+            self.saved_agent_index = 0;
+            *self.saved_agent_table_state.offset_mut() = 0;
+        }
+        self.active_tab = tab;
         if self.active_tab == DashboardTab::Worktrees {
             // Trigger immediate fetch on switch
             self.last_worktree_fetch = std::time::Instant::now();
@@ -397,6 +403,7 @@ impl App {
     /// (finds the worktree matching the selected agent's path).
     pub fn remove_selected_worktree(&mut self) {
         let worktree = match self.active_tab {
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills => return,
             DashboardTab::Worktrees => {
                 let Some(selected) = self.worktree_table_state.selected() else {
                     return;
@@ -814,6 +821,7 @@ impl App {
     pub fn show_base_branch_picker(&mut self) {
         // Resolve repo path, branch, and current base from whichever tab is active
         let (repo_path, worktree_branch, current_base) = match self.active_tab {
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills => return,
             DashboardTab::Worktrees => {
                 let Some(selected) = self.worktree_table_state.selected() else {
                     return;

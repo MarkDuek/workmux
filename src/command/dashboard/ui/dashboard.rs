@@ -22,7 +22,7 @@ use super::format::{format_git_status, format_pr_status, truncate};
 use super::theme::ThemePalette;
 use super::worktree::{render_worktree_preview, render_worktree_table};
 
-/// Render the tab header line showing Agents | Worktrees with active tab highlighted.
+/// Render the dashboard tabs.
 fn render_tab_header(f: &mut Frame, app: &App, area: Rect) {
     let active_style = Style::default()
         .fg(app.palette.header)
@@ -31,16 +31,43 @@ fn render_tab_header(f: &mut Frame, app: &App, area: Rect) {
     let pipe_style = Style::default().fg(app.palette.border);
     let rule_style = Style::default().fg(app.palette.border);
 
-    let (agents_style, worktrees_style) = match app.active_tab {
-        DashboardTab::Agents => (active_style, inactive_style),
-        DashboardTab::Worktrees => (inactive_style, active_style),
-    };
-
     let tabs_spans = vec![
         Span::raw("  "),
-        Span::styled("Agents", agents_style),
+        Span::styled(
+            "Sessions",
+            if app.active_tab == DashboardTab::Agents {
+                active_style
+            } else {
+                inactive_style
+            },
+        ),
         Span::styled(" \u{2502} ", pipe_style),
-        Span::styled("Worktrees", worktrees_style),
+        Span::styled(
+            "Agents",
+            if app.active_tab == DashboardTab::SavedAgents {
+                active_style
+            } else {
+                inactive_style
+            },
+        ),
+        Span::styled(" \u{2502} ", pipe_style),
+        Span::styled(
+            "Skills",
+            if app.active_tab == DashboardTab::SavedSkills {
+                active_style
+            } else {
+                inactive_style
+            },
+        ),
+        Span::styled(" \u{2502} ", pipe_style),
+        Span::styled(
+            "Worktrees",
+            if app.active_tab == DashboardTab::Worktrees {
+                active_style
+            } else {
+                inactive_style
+            },
+        ),
     ];
     let rule = Line::from(Span::styled(
         "\u{2500}".repeat(area.width as usize),
@@ -90,8 +117,188 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
     // Tab header
     render_tab_header(f, app, tab_area);
 
+    if matches!(
+        app.active_tab,
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills
+    ) {
+        let skills_tab = app.active_tab == DashboardTab::SavedSkills;
+        let names = match crate::agent_homes::root().and_then(|root| {
+            if skills_tab {
+                crate::agent_homes::skills(&root)
+            } else {
+                crate::agent_homes::list(&root)
+            }
+        }) {
+            Ok(names) => names,
+            Err(error) => {
+                f.render_widget(
+                    Paragraph::new(format!("Could not read agent homes: {error:#}")),
+                    table_area,
+                );
+                Vec::new()
+            }
+        };
+        app.saved_agent_index = app.saved_agent_index.min(names.len().saturating_sub(1));
+        let rows = names.iter().map(|name| Row::new(vec![name.as_str()]));
+        let header = format::resource_table_header(
+            format::ResourceHeaderState {
+                palette: &app.palette,
+                spinner_frame: app.spinner_frame,
+                git_fetching: false,
+                pr_fetching: false,
+            },
+            &[format::ResourceHeaderCell::Plain(if skills_tab {
+                "Skill"
+            } else {
+                "Agent"
+            })],
+        );
+        let table = Table::new(rows, [Constraint::Fill(1)])
+            .header(header)
+            .block(Block::default())
+            .row_highlight_style(Style::default().bg(app.palette.highlight_row_bg))
+            .highlight_symbol(selection_symbol(&app.palette));
+        app.saved_agent_table_state
+            .select((!names.is_empty()).then_some(app.saved_agent_index));
+        f.render_stateful_widget(table, table_area, &mut app.saved_agent_table_state);
+        if let Some(preview) = preview_area {
+            let text = names
+                .get(app.saved_agent_index)
+                .and_then(|name| {
+                    crate::agent_homes::root().ok().map(|root| {
+                        if skills_tab {
+                            root.join("skills").join(name).join("SKILL.md")
+                        } else {
+                            root.join(name).join("identity.md")
+                        }
+                    })
+                })
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_else(|| {
+                    if skills_tab {
+                        "No saved skills. Press n to create one."
+                    } else {
+                        "No saved agents. Press n to create one."
+                    }
+                    .into()
+                });
+            let title = names.get(app.saved_agent_index).map_or_else(
+                || " Preview ".to_string(),
+                |name| format!(" Preview: {name} "),
+            );
+            let block = preview_block(title, &app.palette);
+            f.render_widget(Paragraph::new(text).block(block), preview);
+        }
+        let footer = if let Some(form) = &app.new_skill {
+            let mut lines = vec![
+                Line::from(format!(
+                    "Name: {}{}",
+                    form.name,
+                    if form.step == 0 { "_" } else { "" }
+                )),
+                Line::from(format!(
+                    "Description: {}{}",
+                    form.description,
+                    if form.step == 1 { "_" } else { "" }
+                )),
+                Line::from("Instructions open in your editor after creation."),
+            ];
+            if let Some(error) = &form.error {
+                lines.push(Line::from(error.as_str()));
+            }
+            let area = super::popup::centered_rect(f.area(), 72, lines.len() as u16 + 2);
+            let block = super::popup::popup_block(Some("New shared skill"), &app.palette);
+            super::popup::render_popup(
+                f,
+                area,
+                Paragraph::new(lines)
+                    .block(block)
+                    .wrap(ratatui::widgets::Wrap { trim: false }),
+            );
+            "  Enter: next/create   Esc: cancel"
+        } else if let Some(form) = &app.new_agent {
+            let mut lines = vec![
+                Line::from(format!(
+                    "Name: {}{}",
+                    form.name,
+                    if form.step == 0 { "_" } else { "" }
+                )),
+                Line::from(format!(
+                    "Role: {}{}",
+                    form.role,
+                    if form.step == 1 { "_" } else { "" }
+                )),
+                Line::from("Skills (↑/↓ move, Space toggle):"),
+            ];
+            if form.skills.is_empty() {
+                lines.push(Line::from("No shared skills in ~/.lodge/skills/"));
+            }
+            for (index, skill) in form.skills.iter().enumerate() {
+                lines.push(Line::from(format!(
+                    "{} [{}] {}",
+                    if form.step == 2 && index == form.cursor {
+                        ">"
+                    } else {
+                        " "
+                    },
+                    if form.selected.contains(skill) {
+                        "x"
+                    } else {
+                        " "
+                    },
+                    skill
+                )));
+            }
+            if let Some(error) = &form.error {
+                lines.push(Line::from(error.as_str()));
+            }
+            let area = super::popup::centered_rect(
+                f.area(),
+                72,
+                (lines.len() as u16 + 2).min(f.area().height),
+            );
+            let block = super::popup::popup_block(Some("New agent"), &app.palette);
+            super::popup::render_popup(
+                f,
+                area,
+                Paragraph::new(lines)
+                    .block(block)
+                    .wrap(ratatui::widgets::Wrap { trim: false }),
+            );
+            "  Enter: next/create   Esc: cancel"
+        } else {
+            "  ↑/↓: select   Enter: open   n: new agent   s: new skill   Tab: switch   q: quit"
+        };
+        if app.new_agent.is_none() && app.new_skill.is_none() {
+            let p = &app.palette;
+            let dimmed = Style::default().fg(p.dimmed);
+            let bold = Style::default().fg(p.text).add_modifier(Modifier::BOLD);
+            let items = vec![
+                footer_cmd("Enter", "Open", dimmed, bold),
+                footer_cmd(
+                    "n",
+                    if skills_tab { "New skill" } else { "New agent" },
+                    dimmed,
+                    bold,
+                ),
+                footer_cmd(
+                    "Tab",
+                    if skills_tab { "Worktrees" } else { "Skills" },
+                    dimmed,
+                    bold,
+                ),
+                footer_cmd("q", "Quit", dimmed, bold),
+            ];
+            render_agent_footer(f, footer_area, items, false, p);
+        } else {
+            f.render_widget(Paragraph::new(footer), footer_area);
+        }
+        return;
+    }
+
     // Table (agents or worktrees based on active tab)
     match app.active_tab {
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
         DashboardTab::Agents => render_table(f, app, table_area),
         DashboardTab::Worktrees => render_worktree_table(f, app, table_area),
     }
@@ -99,6 +306,7 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
     // Preview (only for backends that support it)
     if let Some(preview) = preview_area {
         match app.active_tab {
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
             DashboardTab::Agents => render_preview(f, app, preview),
             DashboardTab::Worktrees => render_worktree_preview(f, app, preview),
         }
@@ -117,6 +325,7 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
         );
     } else {
         match app.active_tab {
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
             DashboardTab::Agents => {
                 if app.filter_active {
                     f.render_widget(render_footer_filter(app), footer_area);
@@ -370,17 +579,27 @@ fn build_agent_table(
 
     let constraints = agent_column_constraints(columns, &widths);
 
-    let highlight_symbol = Text::from(Line::from(Span::styled(
-        "▌ ",
-        Style::default().fg(palette.info),
-    )));
     let row_highlight_style = Style::default().bg(palette.highlight_row_bg);
 
     Table::new(rows, constraints)
         .header(format::resource_table_header(header_state, &header_cells))
         .block(Block::default())
         .row_highlight_style(row_highlight_style)
-        .highlight_symbol(highlight_symbol)
+        .highlight_symbol(selection_symbol(palette))
+}
+
+fn selection_symbol(palette: &ThemePalette) -> Text<'static> {
+    Text::from(Line::from(Span::styled(
+        "▌ ",
+        Style::default().fg(palette.info),
+    )))
+}
+
+fn preview_block(title: String, palette: &ThemePalette) -> Block<'static> {
+    Block::bordered()
+        .title(title)
+        .title_style(Style::default().fg(palette.header))
+        .border_style(Style::default().fg(palette.border))
 }
 
 fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
@@ -682,10 +901,14 @@ fn render_preview(f: &mut Frame, app: &mut App, area: Rect) {
         )
     };
 
-    let mut block = Block::bordered()
-        .title(title)
-        .title_style(title_style)
-        .border_style(border_style);
+    let mut block = if app.input_mode {
+        Block::bordered()
+            .title(title)
+            .title_style(title_style)
+            .border_style(border_style)
+    } else {
+        preview_block(title, &app.palette)
+    };
 
     // Add right-aligned PR check detail to the preview border
     if let Some(agent) = selected_agent
@@ -940,7 +1163,7 @@ fn render_footer_normal(f: &mut Frame, app: &App, area: Rect) -> bool {
     if !app.filter_text.is_empty() {
         items.push(footer_cmd("/", &app.filter_text, dimmed, bold_text));
     }
-    items.push(footer_cmd("Tab", "Worktrees", dimmed, bold_text));
+    items.push(footer_cmd("Tab", "Agents", dimmed, bold_text));
     items.push(footer_cmd("q", "Quit", dimmed, bold_text));
 
     render_agent_footer(f, area, items, app.show_remote_tip, p)
@@ -981,7 +1204,7 @@ fn render_worktree_footer_normal(f: &mut Frame, app: &App, area: Rect) {
             bold_text,
         ));
     }
-    items.push(footer_cmd("Tab", "Agents", dimmed, bold_text));
+    items.push(footer_cmd("Tab", "Sessions", dimmed, bold_text));
     items.push(footer_cmd("q", "Quit", dimmed, bold_text));
 
     render_pinned_footer(f, area, &items, dimmed, bold_text, pipe_style);

@@ -259,7 +259,20 @@ impl From<CliMuxMode> for MuxMode {
 }
 
 #[derive(Subcommand)]
+enum AgentHomeAction {
+    /// Create a new agent home.
+    Create { name: String },
+    /// List agent homes.
+    List,
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// Create or list persistent agent homes.
+    Agents {
+        #[command(subcommand)]
+        action: AgentHomeAction,
+    },
     #[command(name = "_remote-operation", hide = true)]
     RemoteOperation {
         remote: String,
@@ -1120,6 +1133,22 @@ pub fn run() -> Result<()> {
     // prompt, or check for updates.
     let cli = match cli.command {
         Commands::Node(args) => return command::node::run(args),
+        Commands::Agents { action } => {
+            let root = crate::agent_homes::root()?;
+            return match action {
+                AgentHomeAction::Create { name } => {
+                    let path = crate::agent_homes::create(&root, &name)?;
+                    println!("{}", path.display());
+                    Ok(())
+                }
+                AgentHomeAction::List => {
+                    for name in crate::agent_homes::list(&root)? {
+                        println!("{name}");
+                    }
+                    Ok(())
+                }
+            };
+        }
         command => Cli { command },
     };
 
@@ -1530,6 +1559,7 @@ pub fn run() -> Result<()> {
         Commands::Sandbox(args) => command::sandbox::run(args),
         Commands::Remote(args) => command::remote::run(args),
         Commands::Node(_) => unreachable!("node is dispatched before config load"),
+        Commands::Agents { .. } => unreachable!("agents is dispatched before config load"),
         Commands::SetWindowStatus { command } => command::set_window_status::run(command),
         Commands::RegisterAgent => command::set_window_status::register_agent(),
         Commands::SetBase { base } => command::set_base::run(&base),

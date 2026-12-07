@@ -143,14 +143,32 @@ pub fn run(
     cli_preview_size: Option<u8>,
     open_diff: bool,
     session_filter: bool,
-    tab: Option<DashboardTab>,
+    mut tab: Option<DashboardTab>,
 ) -> Result<()> {
+    let mut open_diff = open_diff;
+    loop {
+        match run_once(cli_preview_size, open_diff, session_filter, tab)? {
+            Some(previous_tab) => {
+                tab = Some(previous_tab);
+                open_diff = false;
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+fn run_once(
+    cli_preview_size: Option<u8>,
+    open_diff: bool,
+    session_filter: bool,
+    tab: Option<DashboardTab>,
+) -> Result<Option<DashboardTab>> {
     let mux = create_backend(detect_backend());
 
     // Check if multiplexer is running
     if !mux.is_running().unwrap_or(false) {
         println!("No {} server running.", mux.name());
-        return Ok(());
+        return Ok(None);
     }
 
     // Setup terminal
@@ -197,10 +215,15 @@ pub fn run(
     // Dedicated input thread: reads crossterm events and forwards them.
     // Spawned after init + drain so stray keypresses can't trigger actions.
     let input_tx = event_tx;
-    std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
-            if input_tx.send(AppEvent::Terminal(ev)).is_err() {
-                break; // receiver dropped, app is shutting down
+    let input_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let input_flag = input_running.clone();
+    let input_thread = std::thread::spawn(move || {
+        while input_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if event::poll(Duration::from_millis(100)).unwrap_or(false)
+                && let Ok(ev) = event::read()
+                && input_tx.send(AppEvent::Terminal(ev)).is_err()
+            {
+                break;
             }
         }
     });
@@ -279,9 +302,27 @@ pub fn run(
     github::save_pr_cache(app.pr_statuses());
     github::save_check_cache(app.check_statuses());
 
+    input_running.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = input_thread.join();
     terminal_session.restore()?;
+    if let Some(path) = &app.editor_path {
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "vi".into());
+        let parts =
+            shlex::split(&editor).ok_or_else(|| anyhow::anyhow!("Invalid editor command"))?;
+        let (command, args) = parts
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("Editor command is empty"))?;
+        let status = std::process::Command::new(command)
+            .args(args)
+            .arg(path)
+            .status()?;
+        anyhow::ensure!(status.success(), "Editor exited with {status}");
+        return Ok(Some(app.active_tab));
+    }
 
-    Ok(())
+    Ok(None)
 }
 
 /// Handle a single AppEvent, dispatching terminal input or applying background data.
@@ -314,6 +355,119 @@ fn handle_terminal_event(
         return;
     }
 
+    if let Some(form) = &mut app.new_skill {
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            use crossterm::event::KeyCode;
+            match key.code {
+                KeyCode::Esc => app.new_skill = None,
+                KeyCode::Enter if form.step == 0 => form.step = 1,
+                KeyCode::Enter => match crate::agent_homes::root().and_then(|root| {
+                    crate::agent_homes::create_skill(&root, &form.name, &form.description)
+                }) {
+                    Ok(path) => {
+                        app.new_skill = None;
+                        app.editor_path = Some(path);
+                        app.should_quit = true;
+                    }
+                    Err(error) => {
+                        form.error = Some(format!("{error:#}"));
+                        form.step = 0;
+                    }
+                },
+                KeyCode::Backspace => {
+                    if form.step == 0 {
+                        form.name.pop();
+                    } else {
+                        form.description.pop();
+                    }
+                    form.error = None;
+                }
+                KeyCode::Char(c)
+                    if key.modifiers.is_empty()
+                        || key.modifiers == crossterm::event::KeyModifiers::SHIFT =>
+                {
+                    if form.step == 0 {
+                        form.name.push(c);
+                    } else {
+                        form.description.push(c);
+                    }
+                    form.error = None;
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    if let Some(form) = &mut app.new_agent {
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            use crossterm::event::KeyCode;
+            match key.code {
+                KeyCode::Esc => app.new_agent = None,
+                KeyCode::Enter if form.step < 2 => {
+                    form.step += 1;
+                }
+                KeyCode::Enter => {
+                    match crate::agent_homes::root().and_then(|root| {
+                        crate::agent_homes::create_with_skills(
+                            &root,
+                            &form.name,
+                            &form.role,
+                            &form.selected,
+                        )
+                    }) {
+                        Ok(_) => {
+                            app.new_agent = None;
+                        }
+                        Err(error) => {
+                            form.error = Some(format!("{error:#}"));
+                            form.step = 0;
+                        }
+                    }
+                }
+                KeyCode::Up if form.step == 2 => form.cursor = form.cursor.saturating_sub(1),
+                KeyCode::Down if form.step == 2 => {
+                    form.cursor = (form.cursor + 1).min(form.skills.len().saturating_sub(1))
+                }
+                KeyCode::Char(' ') if form.step == 2 => {
+                    if let Some(skill) = form.skills.get(form.cursor) {
+                        if form.selected.contains(skill) {
+                            form.selected.retain(|s| s != skill);
+                        } else {
+                            form.selected.push(skill.clone());
+                        }
+                    }
+                }
+                KeyCode::Backspace if form.step < 2 => {
+                    if form.step == 0 {
+                        form.name.pop();
+                    } else {
+                        form.role.pop();
+                    }
+                    form.error = None;
+                }
+                KeyCode::Char(c)
+                    if form.step < 2
+                        && (key.modifiers.is_empty()
+                            || key.modifiers == crossterm::event::KeyModifiers::SHIFT) =>
+                {
+                    if form.step == 0 {
+                        form.name.push(c);
+                    } else {
+                        form.role.push(c);
+                    }
+                    form.error = None;
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
     // Mouse input is routed against the most recently rendered frame.
     if let Event::Mouse(mouse) = event {
         if handle_mouse_event(app, mouse) {
@@ -335,6 +489,77 @@ fn handle_terminal_event(
     let Event::Key(key) = event else { return };
     if key.kind != KeyEventKind::Press {
         return;
+    }
+
+    if matches!(
+        app.active_tab,
+        app::DashboardTab::SavedAgents | app::DashboardTab::SavedSkills
+    ) && key.modifiers.is_empty()
+    {
+        use crossterm::event::KeyCode;
+        let skills_tab = app.active_tab == app::DashboardTab::SavedSkills;
+        match key.code {
+            KeyCode::Char('n') if skills_tab => {
+                app.new_skill = Some(app::NewSkill::default());
+                return;
+            }
+            KeyCode::Char('n') => {
+                match crate::agent_homes::root().and_then(|root| crate::agent_homes::skills(&root))
+                {
+                    Ok(skills) => {
+                        app.new_agent = Some(app::NewAgent {
+                            name: String::new(),
+                            role: String::new(),
+                            step: 0,
+                            skills,
+                            selected: Vec::new(),
+                            cursor: 0,
+                            error: None,
+                        })
+                    }
+                    Err(error) => {
+                        app.status_message = Some((format!("{error:#}"), std::time::Instant::now()))
+                    }
+                }
+                return;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let count = crate::agent_homes::root()
+                    .and_then(|root| {
+                        if skills_tab {
+                            crate::agent_homes::skills(&root)
+                        } else {
+                            crate::agent_homes::list(&root)
+                        }
+                    })
+                    .map_or(0, |v| v.len());
+                app.saved_agent_index = (app.saved_agent_index + 1).min(count.saturating_sub(1));
+                return;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                app.saved_agent_index = app.saved_agent_index.saturating_sub(1);
+                return;
+            }
+            KeyCode::Enter => {
+                if let Ok(root) = crate::agent_homes::root()
+                    && let Ok(names) = if skills_tab {
+                        crate::agent_homes::skills(&root)
+                    } else {
+                        crate::agent_homes::list(&root)
+                    }
+                    && let Some(name) = names.get(app.saved_agent_index)
+                {
+                    app.editor_path = Some(if skills_tab {
+                        root.join("skills").join(name).join("SKILL.md")
+                    } else {
+                        root.join(name)
+                    });
+                    app.should_quit = true;
+                }
+                return;
+            }
+            _ => {}
+        }
     }
 
     // Help overlay handling - close on any key if open

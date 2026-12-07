@@ -665,6 +665,7 @@ impl App {
     /// Open a URL derived from the selected item's PR URL.
     fn open_pr_url(&mut self, make_url: impl FnOnce(&str) -> String) {
         let pr = match self.active_tab {
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills => None,
             DashboardTab::Agents => self
                 .table_state
                 .selected()
