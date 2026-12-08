@@ -910,3 +910,8 @@ mod removal_tests {
         assert!(!state.contains(&snapshot[0].path));
     }
 }
+pub struct MemoryReview {
+    pub proposals: Vec<crate::memory::Proposal>,
+    pub selected: usize,
+    pub error: Option<String>,
+}

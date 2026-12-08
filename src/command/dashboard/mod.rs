@@ -72,6 +72,47 @@ fn get_context(app: &App) -> Context {
     app.keymap_context()
 }
 
+fn copy_project_id(
+    projects: &[crate::projects::Project],
+    selected: usize,
+    copy: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
+    let project = projects
+        .get(selected)
+        .ok_or_else(|| anyhow::anyhow!("Select a project first"))?;
+    copy(&project.id)?;
+    Ok(format!("Copied project ID: {}", project.id))
+}
+
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let commands: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(not(target_os = "macos"))]
+    let commands: &[(&str, &[&str])] = &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])];
+
+    for (program, args) in commands {
+        if let Ok(mut child) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let written = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+            if child.wait().is_ok_and(|status| status.success()) && written {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("Could not copy project ID: clipboard command unavailable or failed")
+}
+
 fn refresh_workspaces(app: &mut App) {
     let Some(view) = &mut app.workspace_view else {
         return;
@@ -110,6 +151,77 @@ fn leave_terminal(mut writer: impl io::Write) -> io::Result<()> {
         LeaveAlternateScreen,
         Show
     )
+}
+
+fn review_memory_in_editor(proposal: &crate::memory::Proposal) -> Result<bool> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    let parts = shlex::split(&editor).ok_or_else(|| anyhow::anyhow!("Invalid editor command"))?;
+    let (command, args) = parts
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("Editor command is empty"))?;
+    let name = std::path::Path::new(command)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    anyhow::ensure!(
+        matches!(name, "nvim" | "vim" | "vi"),
+        "Memory diff review requires Vim or Neovim; set VISUAL or EDITOR accordingly"
+    );
+    let dir = tempfile::tempdir()?;
+    let before = dir.path().join("before.md");
+    let after = dir.path().join("proposed.md");
+    let marker = dir.path().join("approved");
+    std::fs::write(&before, proposal.before.as_deref().unwrap_or(""))?;
+    let original = proposal
+        .after
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Proposal has no content"))?;
+    std::fs::write(&after, original)?;
+    let marker = marker
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid temporary path"))?
+        .replace('\'', "''");
+    let setup = format!(
+        "wincmd h | setlocal readonly nomodifiable | wincmd l | command! LodgeApprove wall <bar> call writefile(['approved'], '{marker}') <bar> qall!"
+    );
+    let result = (|| -> Result<bool> {
+        let status = std::process::Command::new(command)
+            .args(args)
+            .arg("-d")
+            .arg(&before)
+            .arg(&after)
+            .arg("-c")
+            .arg(&setup)
+            .arg("-c")
+            .arg("echo 'Review the right side; :LodgeApprove saves and approves, :qa! cancels'")
+            .status()?;
+        anyhow::ensure!(
+            status.success(),
+            "Editor exited with {status}; proposal was not approved"
+        );
+        if !dir.path().join("approved").exists() {
+            return Ok(false);
+        }
+        let revised = std::fs::read_to_string(&after)?;
+        crate::daemon::memory_approve_reviewed(&proposal.id, original.to_owned(), revised)?;
+        Ok(true)
+    })();
+    finish_memory_review(dir, result)
+}
+
+fn finish_memory_review(dir: tempfile::TempDir, result: Result<bool>) -> Result<bool> {
+    match result {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            let saved = dir.keep().join("proposed.md");
+            Err(error.context(format!(
+                "Review was not completed. Saved revision: {}",
+                saved.display()
+            )))
+        }
+    }
 }
 
 struct TerminalSession {
@@ -168,10 +280,18 @@ pub fn run(
     mut tab: Option<DashboardTab>,
 ) -> Result<()> {
     let mut open_diff = open_diff;
+    let mut review_error = None;
     loop {
-        match run_once(cli_preview_size, open_diff, session_filter, tab)? {
-            Some(previous_tab) => {
+        match run_once(
+            cli_preview_size,
+            open_diff,
+            session_filter,
+            tab,
+            review_error.take(),
+        )? {
+            Some((previous_tab, error)) => {
                 tab = Some(previous_tab);
+                review_error = error;
                 open_diff = false;
             }
             None => return Ok(()),
@@ -184,7 +304,8 @@ fn run_once(
     open_diff: bool,
     session_filter: bool,
     tab: Option<DashboardTab>,
-) -> Result<Option<DashboardTab>> {
+    review_error: Option<String>,
+) -> Result<Option<(DashboardTab, Option<String>)>> {
     let mux = create_backend(detect_backend());
 
     // Check if multiplexer is running
@@ -206,6 +327,13 @@ fn run_once(
     // where stray terminal events (e.g. the Enter key used to launch the command)
     // get queued and processed before the app is ready.
     let mut app = App::new(mux, session_filter, event_tx.clone())?;
+    if let Some(error) = review_error {
+        app.memory_review = Some(app::MemoryReview {
+            proposals: crate::daemon::memory_list().unwrap_or_default(),
+            selected: 0,
+            error: Some(error),
+        });
+    }
 
     // CLI preview size overrides config and saved preference if provided
     if let Some(size) = cli_preview_size {
@@ -327,6 +455,12 @@ fn run_once(
     input_running.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = input_thread.join();
     terminal_session.restore()?;
+    if let Some(proposal) = &app.memory_editor {
+        let error = review_memory_in_editor(proposal)
+            .err()
+            .map(|error| format!("{error:#}"));
+        return Ok(Some((app.active_tab, error)));
+    }
     if let Some(path) = &app.editor_path {
         let editor = std::env::var("VISUAL")
             .or_else(|_| std::env::var("EDITOR"))
@@ -341,7 +475,7 @@ fn run_once(
             .arg(path)
             .status()?;
         anyhow::ensure!(status.success(), "Editor exited with {status}");
-        return Ok(Some(app.active_tab));
+        return Ok(Some((app.active_tab, None)));
     }
 
     Ok(None)
@@ -363,6 +497,55 @@ fn handle_terminal_event(
     event: Event,
     last_preview_refresh: &mut std::time::Instant,
 ) {
+    if let Some(review) = &mut app.memory_review {
+        use crossterm::event::KeyCode;
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => app.memory_review = None,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    review.selected =
+                        (review.selected + 1).min(review.proposals.len().saturating_sub(1));
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    review.selected = review.selected.saturating_sub(1)
+                }
+                KeyCode::Enter => {
+                    if let Some(p) = review.proposals.get(review.selected) {
+                        if p.status == "pending" {
+                            app.memory_editor = Some(p.clone());
+                            app.should_quit = true;
+                        } else {
+                            app.status_message = Some(("Approval outcome is uncertain; inspect the memory file before rejecting".into(), std::time::Instant::now()));
+                        }
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(p) = review.proposals.get(review.selected) {
+                        match crate::daemon::memory_update(&p.id, "reject", None)
+                            .and_then(|()| crate::daemon::memory_list())
+                        {
+                            Ok(proposals) => {
+                                review.proposals = proposals;
+                                review.selected = review
+                                    .selected
+                                    .min(review.proposals.len().saturating_sub(1));
+                                app.status_message =
+                                    Some(("Proposal rejected".into(), std::time::Instant::now()));
+                            }
+                            Err(error) => {
+                                app.status_message =
+                                    Some((format!("{error:#}"), std::time::Instant::now()))
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
     // Sweep in progress - block all input except Ctrl+C until complete
     if app.sweep_progress.is_some() {
         if let Event::Key(key) = &event
@@ -872,6 +1055,18 @@ fn handle_terminal_event(
                 }
                 return;
             }
+            KeyCode::Char('y') => {
+                let result = crate::projects::root()
+                    .and_then(|root| crate::projects::list(&root))
+                    .and_then(|projects| {
+                        copy_project_id(&projects, app.saved_agent_index, copy_to_clipboard)
+                    });
+                app.status_message = Some((
+                    result.unwrap_or_else(|error| format!("{error:#}")),
+                    std::time::Instant::now(),
+                ));
+                return;
+            }
             KeyCode::Char('j')
             | KeyCode::Down
             | KeyCode::Char('k')
@@ -925,6 +1120,33 @@ fn handle_terminal_event(
         use crossterm::event::KeyCode;
         let skills_tab = app.active_tab == app::DashboardTab::SavedSkills;
         match key.code {
+            KeyCode::Char('m') if !skills_tab => {
+                let result = crate::agent_homes::root()
+                    .and_then(|root| crate::agent_homes::list(&root))
+                    .and_then(|agents| {
+                        let name = agents
+                            .get(app.saved_agent_index)
+                            .ok_or_else(|| anyhow::anyhow!("Select an agent first"))?;
+                        Ok(crate::daemon::memory_list()?
+                            .into_iter()
+                            .filter(|proposal| &proposal.agent == name)
+                            .collect())
+                    });
+                match result {
+                    Ok(proposals) => {
+                        app.status_message = None;
+                        app.memory_review = Some(app::MemoryReview {
+                            proposals,
+                            selected: 0,
+                            error: None,
+                        });
+                    }
+                    Err(error) => {
+                        app.status_message = Some((format!("{error:#}"), std::time::Instant::now()))
+                    }
+                }
+                return;
+            }
             KeyCode::Char('n') if skills_tab => {
                 app.new_skill = Some(app::NewSkill::default());
                 return;
@@ -1287,6 +1509,36 @@ fn handle_terminal_event(
 mod tests {
     use super::{enter_terminal, leave_terminal, next_timeout};
     use std::time::Duration;
+
+    #[test]
+    fn failed_memory_review_keeps_saved_revision() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(parent.path()).unwrap();
+        let saved = dir.path().join("proposed.md");
+        std::fs::write(&saved, "edited content").unwrap();
+        let error = super::finish_memory_review(dir, Err(anyhow::anyhow!("daemon unavailable")))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(&saved.display().to_string()));
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "edited content");
+    }
+
+    #[test]
+    fn copies_only_the_selected_project_id() {
+        let projects = vec![crate::projects::Project {
+            id: "0123456789abcdef".into(),
+            name: "Example".into(),
+            root: "/example".into(),
+            default_workspace: None,
+        }];
+        let message = super::copy_project_id(&projects, 0, |id| {
+            assert_eq!(id, "0123456789abcdef");
+            Ok(())
+        })
+        .unwrap();
+        assert!(message.contains("0123456789abcdef"));
+        assert!(super::copy_project_id(&projects, 1, |_| unreachable!()).is_err());
+        assert!(super::copy_project_id(&projects, 0, |_| anyhow::bail!("copy failed")).is_err());
+    }
 
     #[test]
     fn disabled_preview_deadline_does_not_shorten_tick_wait() {

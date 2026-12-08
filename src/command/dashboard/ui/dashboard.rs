@@ -255,7 +255,7 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
             app.status_message
                 .as_ref()
                 .map(|(message, _)| message.as_str())
-                .unwrap_or("  l: launch in root   w: workspaces   n: register   e/Enter: edit   d: unregister   Tab: switch   q: quit")
+                .unwrap_or("  l: launch   w: workspaces   y: copy ID   n: register   e/Enter: edit   d: unregister")
         };
         f.render_widget(Paragraph::new(message), footer_area);
         return;
@@ -411,7 +411,7 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
             );
             "  Enter: next/create   Esc: cancel"
         } else {
-            "  ↑/↓: select   Enter: open   n: new agent   s: new skill   Tab: switch   q: quit"
+            "  ↑/↓: select   Enter: open   m: memory proposals   n: new agent   s: new skill   Tab: switch"
         };
         if app.new_agent.is_none() && app.new_skill.is_none() {
             let p = &app.palette;

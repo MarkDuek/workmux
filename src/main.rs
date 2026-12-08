@@ -19,6 +19,7 @@ mod jj;
 mod llm;
 mod logger;
 mod markdown;
+mod memory;
 mod multiplexer;
 mod naming;
 mod nerdfont;

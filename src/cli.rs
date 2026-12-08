@@ -322,10 +322,32 @@ enum SessionAction {
     List,
     /// Return to a running session.
     Open { id: String },
+    /// List saved agents and running Lodge sessions as JSON.
+    Discover,
+    /// Send a message to an existing Lodge session (read text from stdin).
+    Send { target: String },
+    /// Set or clear a human-readable session alias.
+    Alias { id: String, alias: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum MemoryAction {
+    /// Propose the complete updated memory text on stdin.
+    Propose {
+        #[arg(long, value_parser = ["global", "project"])]
+        scope: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Propose a Lodge memory update.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
     /// Start or open daemon-managed sessions.
     Session {
         #[command(subcommand)]
@@ -1214,11 +1236,41 @@ pub fn run() -> Result<()> {
     let cli = match cli.command {
         Commands::Node(args) => return command::node::run(args),
         Commands::LodgeDaemon => return crate::daemon::run(),
+        Commands::Memory {
+            action: MemoryAction::Propose { scope, session },
+        } => {
+            use std::io::Read;
+            let mut content = String::new();
+            std::io::stdin()
+                .take(16 * 1024 + 1)
+                .read_to_string(&mut content)?;
+            let result = crate::daemon::memory_propose(session, scope, content)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            return Ok(());
+        }
         Commands::Session { action } => {
             return match action {
                 SessionAction::New => crate::daemon::new_session(),
                 SessionAction::List => crate::daemon::list_sessions(),
                 SessionAction::Open { id } => crate::daemon::open_session(&id),
+                SessionAction::Discover => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&crate::daemon::communication_list()?)?
+                    );
+                    Ok(())
+                }
+                SessionAction::Send { target } => {
+                    use std::io::Read;
+                    let mut text = String::new();
+                    std::io::stdin()
+                        .take(16 * 1024 + 1)
+                        .read_to_string(&mut text)?;
+                    let result = crate::daemon::communication_send_human(target, text)?;
+                    println!("{}", serde_json::to_string(&result)?);
+                    Ok(())
+                }
+                SessionAction::Alias { id, alias } => crate::daemon::set_session_alias(id, alias),
             };
         }
         Commands::Daemon { action } => {
@@ -1750,6 +1802,7 @@ pub fn run() -> Result<()> {
         Commands::Project { .. } => unreachable!("project is dispatched before config load"),
         Commands::Workspace { .. } => unreachable!("workspace is dispatched before config load"),
         Commands::Session { .. } => unreachable!("session is dispatched before config load"),
+        Commands::Memory { .. } => unreachable!("memory is dispatched before config load"),
         Commands::Daemon { .. } | Commands::LodgeDaemon => {
             unreachable!("daemon is dispatched before config load")
         }

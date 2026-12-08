@@ -45,7 +45,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     }
 
     // Render overlays on top
-    let has_modal = app.sweep_progress.is_some()
+    let has_modal = app.memory_review.is_some()
+        || app.sweep_progress.is_some()
         || app.show_help
         || app.pending_kill_pane_id.is_some()
         || app.pending_remove.is_some()
@@ -61,7 +62,48 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         dim_buffer(f);
     }
 
-    if app.sweep_progress.is_some() {
+    if let Some(review) = &app.memory_review {
+        use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+        let area = popup::centered_rect(f.area(), 90, 90);
+        let title = "Memory proposals — j/k select, Enter review, d reject, Esc close";
+        let mut text = if review.proposals.is_empty() {
+            "No pending memory proposals.".to_string()
+        } else {
+            let visible = usize::from(area.height.saturating_sub(4) / 2).max(1);
+            let start = review.selected.saturating_add(1).saturating_sub(visible);
+            review
+                .proposals
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible)
+                .map(|(index, p)| {
+                    format!(
+                        "{} {}  {}  {}  project: {}  session: {}\n  {}\n",
+                        if index == review.selected { ">" } else { " " },
+                        p.id,
+                        p.status,
+                        p.scope,
+                        p.project.as_deref().unwrap_or("none"),
+                        p.session,
+                        p.target.display()
+                    )
+                })
+                .collect()
+        };
+        if let Some(message) = &review.error {
+            text = format!("{message}\n\n{text}");
+        } else if let Some((message, _)) = &app.status_message {
+            text = format!("{message}\n\n{text}");
+        }
+        popup::render_popup(
+            f,
+            area,
+            Paragraph::new(text)
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .wrap(Wrap { trim: false }),
+        );
+    } else if app.sweep_progress.is_some() {
         render_sweep_progress(f, app);
     } else if app.show_help {
         render_help(f, app);

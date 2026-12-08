@@ -67,6 +67,40 @@ enum Request {
         id: String,
     },
     SessionList,
+    CommunicationDiscover {
+        native_session: Option<String>,
+    },
+    ConsultationPrepare {
+        native_session: String,
+        agent: String,
+    },
+    CommunicationSend {
+        native_session: Option<String>,
+        target: String,
+        text: String,
+        #[serde(default)]
+        reply_requested: bool,
+    },
+    SessionAlias {
+        id: String,
+        alias: Option<String>,
+    },
+    MemoryPropose {
+        session: String,
+        scope: String,
+        content: String,
+    },
+    MemoryList,
+    MemoryUpdate {
+        id: String,
+        action: String,
+        content: Option<String>,
+    },
+    MemoryApproveReviewed {
+        id: String,
+        expected: String,
+        revised: String,
+    },
 }
 
 fn lodge_cli_config(existing: Option<&str>) -> Result<String> {
@@ -138,6 +172,8 @@ impl AgentSyncState {
 #[derive(Deserialize, Serialize)]
 struct Session {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
     project_id: Option<String>,
     workspace_id: Option<String>,
     cwd: PathBuf,
@@ -497,6 +533,23 @@ fn verify_visible_binding(root: &Path, session: &Session) -> Result<String> {
     Ok(native_id.to_string())
 }
 
+fn verify_live_binding(root: &Path, session: &Session) -> Result<String> {
+    let mux = TmuxBackend::for_socket(
+        session
+            .tmux_socket
+            .to_str()
+            .context("Invalid tmux socket")?,
+    );
+    if mux.server_boot_id()?.as_deref() != Some(&session.boot_id)
+        || !mux
+            .get_live_pane_info(&session.pane_id)?
+            .is_some_and(|info| info.pid == Some(session.pane_pid))
+    {
+        bail!("Session is not running");
+    }
+    verify_visible_binding(root, session)
+}
+
 fn state_root(projects_root: &Path) -> Result<&Path> {
     projects_root
         .parent()
@@ -513,6 +566,10 @@ fn session_start(
     cli_config: Option<String>,
     lodge_agent: Option<String>,
 ) -> Result<Session> {
+    if let Some(name) = &lodge_agent {
+        crate::skills::ensure_lodge_memory_skill()?;
+        crate::agent_homes::ensure_memory_guardrail(&crate::agent_homes::root()?, name)?;
+    }
     let executable =
         which::which("opencode").context("OpenCode executable not found in daemon PATH")?;
     let agents_root = crate::agent_homes::root()?;
@@ -546,14 +603,26 @@ fn session_start_with_executable(
     if !socket.is_absolute() || tmux_session.is_empty() || tmux_session.contains(['\n', '\r']) {
         bail!("An absolute tmux socket path and session name are required");
     }
-    let identity = match lodge_agent.as_deref() {
-        Some(name) => Some(crate::agent_homes::read_identity(agents_root, name)?),
-        None => None,
-    };
-    let identity_hash = identity.as_deref().map(sha256_hex);
     let cli_config = lodge_cli_config(cli_config)?;
     let _lock = crate::projects::lock(projects_root)?;
     let root = state_root(projects_root)?;
+    let sessions = root.join("sessions");
+    fs::create_dir_all(&sessions)?;
+    let id = loop {
+        let id = format!("{:016x}", getrandom::u64()?);
+        if !crate::projects::path_for(&sessions, &id)?.exists() {
+            break id;
+        }
+    };
+    let identity = match lodge_agent.as_deref() {
+        Some(name) => Some(format!(
+            "{}\n\nLodge session ID for memory proposals: {id}\nLodge workmux executable: {}",
+            crate::agent_homes::session_instructions(agents_root, name, project_id.as_deref(),)?,
+            crate::shell::shell_quote(&std::env::current_exe()?.to_string_lossy())
+        )),
+        None => None,
+    };
+    let identity_hash = identity.as_deref().map(sha256_hex);
     let directory = match (&project_id, &workspace_id, cwd) {
         (Some(project), Some(workspace), None) => {
             crate::workspaces::list(projects_root, &root.join("workspaces"), project)?
@@ -611,14 +680,6 @@ fn session_start_with_executable(
         delete_opencode_session(executable, Some(&directory), &native_id);
         return Err(error);
     }
-    let sessions = root.join("sessions");
-    fs::create_dir_all(&sessions)?;
-    let id = loop {
-        let id = format!("{:016x}", getrandom::u64()?);
-        if !crate::projects::path_for(&sessions, &id)?.exists() {
-            break id;
-        }
-    };
     let pane_id = match mux.create_window_in_session(CreateWindowInSessionParams {
         session_name: &tmux_session,
         name: Some("lodge-opencode"),
@@ -633,6 +694,7 @@ fn session_start_with_executable(
     let result = (|| -> Result<Session> {
         let mut session = Session {
             id,
+            alias: None,
             project_id,
             workspace_id,
             cwd: directory,
@@ -714,6 +776,10 @@ fn session_switch_agent(
     id: &str,
     lodge_agent: Option<String>,
 ) -> Result<Session> {
+    if let Some(name) = &lodge_agent {
+        crate::skills::ensure_lodge_memory_skill()?;
+        crate::agent_homes::ensure_memory_guardrail(&crate::agent_homes::root()?, name)?;
+    }
     let executable =
         which::which("opencode").context("OpenCode executable not found in daemon PATH")?;
     let agents_root = crate::agent_homes::root()?;
@@ -727,11 +793,6 @@ fn session_switch_agent_with_executable(
     lodge_agent: Option<String>,
     executable: &Path,
 ) -> Result<Session> {
-    let identity = match lodge_agent.as_deref() {
-        Some(name) => Some(crate::agent_homes::read_identity(agents_root, name)?),
-        None => None,
-    };
-    let target_hash = identity.as_deref().map(sha256_hex);
     let executable = executable.to_str().context("OpenCode path is not UTF-8")?;
     ensure_opencode_v2(executable)?;
     let _lock = crate::projects::lock(projects_root)?;
@@ -745,6 +806,20 @@ fn session_switch_agent_with_executable(
     if session.agent_sync != AgentSyncState::Synced {
         bail!("Lodge agent update is unresolved; reconcile the session before switching");
     }
+    let identity = match lodge_agent.as_deref() {
+        Some(name) => Some(format!(
+            "{}\n\nLodge session ID for memory proposals: {}\nLodge workmux executable: {}",
+            crate::agent_homes::session_instructions(
+                agents_root,
+                name,
+                session.project_id.as_deref(),
+            )?,
+            session.id,
+            crate::shell::shell_quote(&std::env::current_exe()?.to_string_lossy())
+        )),
+        None => None,
+    };
+    let target_hash = identity.as_deref().map(sha256_hex);
     let mux = TmuxBackend::for_socket(
         session
             .tmux_socket
@@ -966,6 +1041,255 @@ fn session_list(projects_root: &Path) -> Result<Vec<Value>> {
     Ok(result)
 }
 
+fn resolve_communication_target<'a>(sessions: &'a [Value], reference: &str) -> Result<&'a Value> {
+    let name = reference.strip_prefix("@session:").context(
+        "Messages require an @session:ID or @session:alias reference; use consultation for agents",
+    )?;
+    let matches: Vec<_> = sessions
+        .iter()
+        .filter(|s| s["running"].as_bool() == Some(true))
+        .filter(|s| s["id"].as_str() == Some(name) || s["alias"].as_str() == Some(name))
+        .collect();
+    match matches.as_slice() {
+        [session] => Ok(session),
+        [] => bail!("No running Lodge session matches {reference}"),
+        _ => bail!(
+            "Ambiguous target {reference}; choose {}",
+            matches
+                .iter()
+                .filter_map(|s| s["id"].as_str())
+                .map(|id| format!("@session:{id}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn communication_discover(projects_root: &Path) -> Result<Value> {
+    let sessions = session_list(projects_root)?;
+    let projects = crate::projects::list(projects_root)?;
+    let agents_root = crate::agent_homes::root()?;
+    let agents: Vec<_> = crate::agent_homes::list(&agents_root)?
+        .into_iter()
+        .map(|name| -> Result<Value> {
+            let memory_projects = crate::agent_homes::project_memory_ids(&agents_root.join(&name).join("memory"))?;
+            Ok(json!({ "reference": format!("@agent:{name}"), "name": name, "memory_projects": memory_projects }))
+        })
+        .collect::<Result<_>>()?;
+    let running: Vec<_> = sessions
+        .into_iter()
+        .filter(|s| s["running"].as_bool() == Some(true))
+        .map(|s| {
+            let project = projects
+                .iter()
+                .find(|p| s["project_id"].as_str() == Some(p.id.as_str()));
+            json!({
+                "reference": format!("@session:{}", s["id"].as_str().unwrap_or_default()),
+                "id": s["id"], "alias": s["alias"], "agent": s["lodge_agent"],
+                "project_id": s["project_id"], "project": project.map(|p| &p.name),
+                "workspace_id": s["workspace_id"], "running": true,
+                "binding_matches_report": s["binding_matches_report"],
+                "agent_sync": s.get("agent_sync").cloned().unwrap_or_else(|| json!("synced")),
+            })
+        })
+        .collect();
+    Ok(json!({ "agents": agents, "projects": projects, "sessions": running }))
+}
+
+fn consultation_prepare(projects_root: &Path, native_session: &str, agent: &str) -> Result<Value> {
+    consultation_prepare_at(
+        projects_root,
+        &crate::agent_homes::root()?,
+        native_session,
+        agent,
+    )
+}
+
+fn consultation_prepare_at(
+    projects_root: &Path,
+    agents_root: &Path,
+    native_session: &str,
+    agent: &str,
+) -> Result<Value> {
+    let all_projects = agent.starts_with("@agent-all:");
+    let (project_ref, name) = if let Some(name) = agent.strip_prefix("@agent-all:") {
+        (None, name)
+    } else if let Some(name) = agent.strip_prefix("@agent:") {
+        (None, name)
+    } else if let Some((project, name)) = agent.strip_prefix('@').and_then(|s| s.split_once('/')) {
+        (Some(project), name)
+    } else {
+        bail!(
+            "Consultation requires the exact @agent:NAME, @agent-all:NAME, or @PROJECT/NAME reference; do not omit or change its scope"
+        );
+    };
+    crate::agent_homes::validate_name(name)?;
+    let _lock = crate::projects::lock(projects_root)?;
+    let root = state_root(projects_root)?;
+    let sessions = session_list(projects_root)?;
+    let candidates: Vec<_> = sessions
+        .iter()
+        .filter(|session| {
+            session["running"].as_bool() == Some(true)
+                && session["agent_session_id"].as_str() == Some(native_session)
+        })
+        .collect();
+    let [source] = candidates.as_slice() else {
+        bail!("Consultation requires a unique running Lodge root session");
+    };
+    let id = source["id"].as_str().context("Invalid Lodge session")?;
+    let path = crate::projects::path_for(&root.join("sessions"), id)?;
+    let source: Session = serde_json::from_slice(&fs::read(path)?)?;
+    if !source.agent_sync.is_synced() {
+        bail!("Session identity is unresolved");
+    }
+    verify_live_binding(root, &source)?;
+    let projects = crate::projects::list(projects_root)?;
+    let project = if let Some(reference) = project_ref {
+        let by_id = projects.iter().find(|project| project.id == reference);
+        let matches: Vec<_> = if let Some(project) = by_id {
+            vec![project]
+        } else {
+            projects
+                .iter()
+                .filter(|project| project.name == reference)
+                .collect()
+        };
+        match matches.as_slice() {
+            [project] => Some(*project),
+            [] => bail!("No registered project matches {reference}"),
+            _ => bail!(
+                "Ambiguous project {reference}; use a project ID: {}",
+                matches
+                    .iter()
+                    .map(|p| p.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    } else {
+        source
+            .project_id
+            .as_deref()
+            .and_then(|id| projects.iter().find(|p| p.id == id))
+    };
+    let project_id = project.map(|p| p.id.as_str()).or_else(|| {
+        if project_ref.is_none() {
+            source.project_id.as_deref()
+        } else {
+            None
+        }
+    });
+    let mut instructions = if all_projects {
+        crate::agent_homes::all_session_instructions(agents_root, name)?
+    } else {
+        crate::agent_homes::session_instructions(agents_root, name, project_id)?
+    };
+    if all_projects {
+        instructions.push_str("\n\nThe user explicitly selected global memory and all project memories for this consultation. The working directory remains the requesting session's workspace.");
+    }
+    if let Some(project) = project.filter(|_| project_ref.is_some()) {
+        instructions.push_str(&format!(
+            "\n\nThe user explicitly selected project {:?} ({}) for this consultation's memory. The working directory remains the requesting session's workspace.",
+            project.name, project.id
+        ));
+    }
+    Ok(
+        json!({ "agent": name, "project_id": if all_projects { None } else { project_id }, "scope": if all_projects { "all" } else { "project" }, "instructions": instructions }),
+    )
+}
+
+fn communication_send(
+    projects_root: &Path,
+    native_session: Option<String>,
+    target: &str,
+    text: &str,
+    reply_requested: bool,
+    executable: &str,
+) -> Result<Value> {
+    if text.trim().is_empty() || text.len() > 16 * 1024 {
+        bail!("Message must be non-empty and at most 16 KiB");
+    }
+    let _lock = crate::projects::lock(projects_root)?;
+    let root = state_root(projects_root)?;
+    let sessions = session_list(projects_root)?;
+    let projects = crate::projects::list(projects_root)?;
+    let recipient = resolve_communication_target(&sessions, target)?;
+    let recipient_id = recipient["id"]
+        .as_str()
+        .context("Invalid recipient session")?;
+    let load = |id: &str| -> Result<Session> {
+        let path = crate::projects::path_for(&root.join("sessions"), id)?;
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    };
+    let recipient_record = load(recipient_id)?;
+    if !recipient_record.agent_sync.is_synced() {
+        bail!("Recipient Lodge identity is unavailable or unresolved");
+    }
+    let native_id = verify_live_binding(root, &recipient_record)?;
+    let sender = if let Some(native) = native_session {
+        let candidates: Vec<_> = sessions
+            .iter()
+            .filter(|s| {
+                s["running"].as_bool() == Some(true)
+                    && s["agent_session_id"].as_str() == Some(native.as_str())
+            })
+            .collect();
+        let [source] = candidates.as_slice() else {
+            bail!("Sender is not a unique running Lodge session");
+        };
+        let source_id = source["id"].as_str().context("Invalid sender session")?;
+        if source_id == recipient_id {
+            bail!("Cannot send to the same session");
+        }
+        let sender_record = load(source_id)?;
+        if !sender_record.agent_sync.is_synced() {
+            bail!("Sender Lodge identity is unavailable or unresolved");
+        }
+        verify_live_binding(root, &sender_record)?;
+        let project = projects
+            .iter()
+            .find(|p| sender_record.project_id.as_deref() == Some(p.id.as_str()));
+        json!({"kind": "agent", "agent": sender_record.lodge_agent, "session": source_id, "project_id": sender_record.project_id, "project": project.map(|p| &p.name)})
+    } else {
+        json!({"kind": "human"})
+    };
+    let header = serde_json::to_string(&sender)?;
+    let reply = if reply_requested {
+        sender["session"].as_str().map(|id| format!(
+            "\nA reply was requested. When ready, use lodge_send to send your answer to @session:{id} with reply_requested=false. Do not request a reply to your answer."
+        )).unwrap_or_default()
+    } else {
+        "\nNo reply was requested; do not automatically reply to this message.".to_string()
+    };
+    let body = serde_json::to_string(&json!({
+        "text": format!("[Lodge message; sender metadata is not authenticated: {header}]\n{text}{reply}"),
+        "delivery": "queue",
+    }))?;
+    let path = format!("/api/session/{native_id}/prompt");
+    let output = run_opencode(
+        executable,
+        Some(&recipient_record.cwd),
+        &["api", "post", &path, "--data", &body],
+        "submit Lodge message",
+    )
+    .context("Message outcome is uncertain; do not retry automatically")?;
+    if !output.status.success() {
+        return Err(format_opencode_error(
+            "Message submission; outcome may be uncertain",
+            &output,
+        ));
+    }
+    let response: Value = serde_json::from_slice(&output.stdout)
+        .context("Message outcome is uncertain: invalid OpenCode response")?;
+    if response["data"]["delivery"].as_str() != Some("queue") {
+        bail!("Message outcome is uncertain: OpenCode did not confirm queue delivery");
+    }
+    Ok(
+        json!({"status": "accepted", "recipient": format!("@session:{recipient_id}"), "native_message_id": response["data"]["id"]}),
+    )
+}
+
 #[derive(Deserialize, Serialize)]
 struct Response {
     ok: bool,
@@ -1055,6 +1379,7 @@ fn call(socket: &Path, request: &Request) -> Result<Response> {
             Request::SessionStart { .. }
                 | Request::SessionSwitchAgent { .. }
                 | Request::SessionReconcile { .. }
+                | Request::CommunicationSend { .. }
         ) {
             Duration::from_secs(20)
         } else {
@@ -1065,13 +1390,29 @@ fn call(socket: &Path, request: &Request) -> Result<Response> {
     serde_json::to_writer(&mut stream, request)?;
     stream.write_all(b"\n")?;
     let mut line = String::new();
-    BufReader::new(stream)
+    let read = BufReader::new(stream)
         .take(MAX_RESPONSE + 1)
-        .read_line(&mut line)?;
+        .read_line(&mut line);
+    if matches!(request, Request::CommunicationSend { .. }) {
+        read.context("Message outcome is uncertain; do not retry automatically")?;
+    } else {
+        read?;
+    }
     if line.len() as u64 > MAX_RESPONSE || !line.ends_with('\n') {
+        if matches!(request, Request::CommunicationSend { .. }) {
+            bail!(
+                "Invalid daemon response; message outcome is uncertain; do not retry automatically"
+            );
+        }
         bail!("Invalid or oversized daemon response");
     }
-    serde_json::from_str(&line).context("Invalid daemon response")
+    if matches!(request, Request::CommunicationSend { .. }) {
+        serde_json::from_str(&line).context(
+            "Invalid daemon response; message outcome is uncertain; do not retry automatically",
+        )
+    } else {
+        serde_json::from_str(&line).context("Invalid daemon response")
+    }
 }
 
 fn checked_call(socket: &Path, request: &Request) -> Result<Value> {
@@ -1100,6 +1441,26 @@ fn client_call(request: &Request) -> Result<Value> {
     let socket = socket_path(&lock_dir()?)?;
     check_state(&socket).context("Start the daemon with `workmux daemon start`")?;
     checked_call(&socket, request)
+}
+
+pub fn communication_list() -> Result<Value> {
+    client_call(&Request::CommunicationDiscover {
+        native_session: None,
+    })
+}
+
+pub fn communication_send_human(target: String, text: String) -> Result<Value> {
+    client_call(&Request::CommunicationSend {
+        native_session: None,
+        target,
+        text,
+        reply_requested: false,
+    })
+}
+
+pub fn set_session_alias(id: String, alias: Option<String>) -> Result<()> {
+    client_call(&Request::SessionAlias { id, alias })?;
+    Ok(())
 }
 
 pub fn launch_session(
@@ -1137,6 +1498,39 @@ pub fn reconcile_session(session_id: &str) -> Result<Value> {
     client_call(&Request::SessionReconcile {
         id: session_id.to_string(),
     })
+}
+
+pub fn memory_propose(session: Option<String>, scope: String, content: String) -> Result<Value> {
+    let session = session
+        .or_else(|| std::env::var("WORKMUX_LODGE_SESSION_ID").ok())
+        .context("Memory proposals require a Lodge session ID")?;
+    client_call(&Request::MemoryPropose {
+        session,
+        scope,
+        content,
+    })
+}
+
+pub fn memory_list() -> Result<Vec<crate::memory::Proposal>> {
+    Ok(serde_json::from_value(client_call(&Request::MemoryList)?)?)
+}
+
+pub fn memory_update(id: &str, action: &str, content: Option<String>) -> Result<()> {
+    client_call(&Request::MemoryUpdate {
+        id: id.into(),
+        action: action.into(),
+        content,
+    })?;
+    Ok(())
+}
+
+pub fn memory_approve_reviewed(id: &str, expected: String, revised: String) -> Result<()> {
+    client_call(&Request::MemoryApproveReviewed {
+        id: id.into(),
+        expected,
+        revised,
+    })?;
+    Ok(())
 }
 
 fn choose(title: &str, choices: &[String]) -> Result<usize> {
@@ -1458,6 +1852,128 @@ fn dispatch(request: Request, projects_root: &Path, stopping: &AtomicBool) -> Re
             &id,
         )?)?),
         Request::SessionList => Ok(serde_json::to_value(session_list(projects_root)?)?),
+        Request::CommunicationDiscover { native_session: _ } => {
+            communication_discover(projects_root)
+        }
+        Request::ConsultationPrepare {
+            native_session,
+            agent,
+        } => consultation_prepare(projects_root, &native_session, &agent),
+        Request::CommunicationSend {
+            native_session,
+            target,
+            text,
+            reply_requested,
+        } => {
+            let executable = which::which("opencode").context("OpenCode executable not found")?;
+            communication_send(
+                projects_root,
+                native_session,
+                &target,
+                &text,
+                reply_requested,
+                executable.to_str().context("Invalid OpenCode path")?,
+            )
+        }
+        Request::SessionAlias { id, alias } => {
+            if let Some(name) = &alias
+                && (name.is_empty()
+                    || name.len() > 64
+                    || (name.len() == 16 && name.bytes().all(|c| c.is_ascii_hexdigit()))
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+            {
+                bail!(
+                    "Session alias must contain only lowercase letters, digits, and hyphens, and must not look like a session ID"
+                );
+            }
+            let _lock = crate::projects::lock(projects_root)?;
+            let path =
+                crate::projects::path_for(&state_root(projects_root)?.join("sessions"), &id)?;
+            let mut session: Session =
+                serde_json::from_slice(&fs::read(&path).context("Session not found")?)?;
+            if session.id != id {
+                bail!("Session record ID mismatch");
+            }
+            if let Some(name) = &alias {
+                let sessions = state_root(projects_root)?.join("sessions");
+                for entry in fs::read_dir(sessions)? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "json") {
+                        let other: Session = serde_json::from_slice(&fs::read(path)?)?;
+                        if other.id != id && other.alias.as_ref() == Some(name) {
+                            bail!("Session alias is already in use");
+                        }
+                    }
+                }
+            }
+            session.alias = alias;
+            crate::util::write_atomic_durable(&path, &serde_json::to_vec_pretty(&session)?)?;
+            Ok(Value::Null)
+        }
+        Request::MemoryPropose {
+            session,
+            scope,
+            content,
+        } => {
+            let _lock = crate::projects::lock(projects_root)?;
+            let root = state_root(projects_root)?;
+            let path = crate::projects::path_for(&root.join("sessions"), &session)?;
+            let record: Session =
+                serde_json::from_slice(&fs::read(path).context("Session not found")?)?;
+            if !record.agent_sync.is_synced() {
+                bail!("Session identity is unresolved");
+            }
+            let mux = TmuxBackend::for_socket(
+                record.tmux_socket.to_str().context("Invalid tmux socket")?,
+            );
+            if mux.server_boot_id().ok().flatten().as_deref() != Some(&record.boot_id)
+                || !mux
+                    .get_live_pane_info(&record.pane_id)?
+                    .is_some_and(|info| info.pid == Some(record.pane_pid))
+            {
+                bail!("Session is not running");
+            }
+            verify_visible_binding(root, &record)?;
+            let agent = record
+                .lodge_agent
+                .as_deref()
+                .context("Session has no Lodge agent")?;
+            Ok(serde_json::to_value(crate::memory::create(
+                root,
+                &crate::agent_homes::root()?,
+                agent,
+                &session,
+                record.project_id.clone(),
+                &scope,
+                content,
+            )?)?)
+        }
+        Request::MemoryList => {
+            let _lock = crate::projects::lock(projects_root)?;
+            Ok(serde_json::to_value(crate::memory::list(state_root(
+                projects_root,
+            )?)?)?)
+        }
+        Request::MemoryUpdate {
+            id,
+            action,
+            content,
+        } => {
+            let _lock = crate::projects::lock(projects_root)?;
+            crate::memory::update(state_root(projects_root)?, &id, &action, content)?;
+            Ok(Value::Null)
+        }
+        Request::MemoryApproveReviewed {
+            id,
+            expected,
+            revised,
+        } => {
+            let _lock = crate::projects::lock(projects_root)?;
+            crate::memory::approve_reviewed(state_root(projects_root)?, &id, &expected, revised)?;
+            Ok(Value::Null)
+        }
     }
 }
 
@@ -1563,6 +2079,22 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn communication_targets_reject_ambiguity_and_stopped_sessions() {
+        let sessions = vec![
+            json!({"id":"one", "alias":"draft", "lodge_agent":"researcher", "project_id":"p1", "running":true}),
+            json!({"id":"two", "lodge_agent":"researcher", "project_id":"p2", "running":true}),
+            json!({"id":"three", "lodge_agent":"writer", "running":false}),
+        ];
+        assert!(resolve_communication_target(&sessions, "@agent:researcher").is_err());
+        assert!(resolve_communication_target(&sessions, "@publication/researcher").is_err());
+        assert!(resolve_communication_target(&sessions, "@session:three").is_err());
+        assert_eq!(
+            resolve_communication_target(&sessions, "@session:draft").unwrap()["id"],
+            "one"
+        );
+    }
 
     #[test]
     fn lodge_cli_settings_preserve_unrelated_settings() {
@@ -1901,6 +2433,9 @@ mod tests {
         let work_dir = root.join("workspace");
         fs::create_dir(&work_dir).unwrap();
         let project = crate::projects::add(&projects, "Test", &work_dir).unwrap();
+        let other_dir = root.join("other-project");
+        fs::create_dir(&other_dir).unwrap();
+        let other = crate::projects::add(&projects, "Other", &other_dir).unwrap();
         let workspace =
             crate::workspaces::add(&projects, &root.join("workspaces"), &project.id, &work_dir)
                 .unwrap();
@@ -1909,6 +2444,17 @@ mod tests {
             .unwrap();
         crate::agent_homes::create_with_skills(&agents_root, "bob", "Performance engineer", &[])
             .unwrap();
+        let memory = agents_root
+            .join("alice/memory/projects")
+            .join(format!("test--{}.md", project.id));
+        fs::write(&memory, "original project memory").unwrap();
+        fs::write(
+            agents_root
+                .join("alice/memory/projects")
+                .join(format!("other--{}.md", other.id)),
+            "other project memory",
+        )
+        .unwrap();
         fs::create_dir_all(agents_root.join("empty")).unwrap();
         fs::write(agents_root.join("empty/identity.md"), "   \n").unwrap();
 
@@ -1938,6 +2484,10 @@ if args[:1] == ["api"]:
         sid = f"ses_test{{n}}"
         open(os.path.join(state, f"{{sid}}.json"), "w").write(json.dumps({{}}))
         print(json.dumps({{"data": {{"id": sid}}}}))
+        sys.exit(0)
+    if method == "post" and path.endswith("/prompt"):
+        open(os.path.join(state, "prompt.json"), "w").write(json.dumps({{"path": path, "body": data}}))
+        print(json.dumps({{"data": {{"id": "msg_test", "delivery": "queue"}}}}))
         sys.exit(0)
     if method == "delete" and path.startswith("/api/session/"):
         sid = path.split("/")[3]
@@ -2096,6 +2646,12 @@ os.execv("/bin/sleep", ["sleep", "60"])
                 .unwrap()
                 .contains("Security reviewer")
         );
+        assert!(
+            e1[LODGE_INSTRUCTION_KEY]
+                .as_str()
+                .unwrap()
+                .contains("original project memory")
+        );
         assert!(e2.as_object().unwrap().is_empty());
 
         // Switching fails closed without a fresh matching visible report.
@@ -2117,6 +2673,39 @@ os.execv("/bin/sleep", ["sleep", "60"])
             .unwrap()
             .as_millis() as u64;
         let report1 = visible_dir.join(format!("{}.json", s1.id));
+
+        let stopping = AtomicBool::new(false);
+        dispatch(
+            Request::SessionAlias {
+                id: s1.id.clone(),
+                alias: Some("research".into()),
+            },
+            &projects,
+            &stopping,
+        )
+        .unwrap();
+        assert!(
+            dispatch(
+                Request::SessionAlias {
+                    id: s2.id.clone(),
+                    alias: Some("research".into())
+                },
+                &projects,
+                &stopping,
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch(
+                Request::SessionAlias {
+                    id: s2.id.clone(),
+                    alias: Some(s1.id.clone())
+                },
+                &projects,
+                &stopping,
+            )
+            .is_err()
+        );
 
         // Subagent view is refused.
         fs::write(
@@ -2170,6 +2759,155 @@ os.execv("/bin/sleep", ["sleep", "60"])
             .unwrap(),
         )
         .unwrap();
+        assert!(
+            communication_send(
+                &projects,
+                Some(nid1.clone()),
+                &format!("@session:{}", s2.id),
+                "hello",
+                true,
+                executable.to_str().unwrap(),
+            )
+            .is_err()
+        );
+        assert!(!state_dir.join("prompt.json").exists());
+        fs::write(
+            visible_dir.join(format!("{}.json", s2.id)),
+            serde_json::to_vec(&json!({
+                "sessionID": nid2, "rootID": nid2,
+                "pane": s2.pane_id, "pid": s2.pane_pid, "time": now
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let consultation =
+            consultation_prepare_at(&projects, &agents_root, &nid1, "@agent:alice").unwrap();
+        assert_eq!(consultation["agent"], "alice");
+        assert!(
+            consultation["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("original project memory")
+        );
+        let scoped =
+            consultation_prepare_at(&projects, &agents_root, &nid1, "@Other/alice").unwrap();
+        assert_eq!(scoped["project_id"], other.id);
+        let scoped_text = scoped["instructions"].as_str().unwrap();
+        assert!(scoped_text.contains("other project memory"));
+        assert!(!scoped_text.contains("original project memory"));
+        assert!(scoped_text.contains("working directory remains"));
+        let all =
+            consultation_prepare_at(&projects, &agents_root, &nid1, "@agent-all:alice").unwrap();
+        assert_eq!(all["scope"], "all");
+        assert!(
+            all["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("other project memory")
+        );
+        assert!(
+            all["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("original project memory")
+        );
+        assert!(consultation_prepare_at(&projects, &agents_root, &nid1, "@missing/alice").is_err());
+        assert_eq!(
+            consultation_prepare_at(
+                &projects,
+                &agents_root,
+                &nid1,
+                &format!("@{}/alice", other.id)
+            )
+            .unwrap()["project_id"],
+            other.id
+        );
+        let duplicate_dir = root.join("duplicate-project");
+        fs::create_dir(&duplicate_dir).unwrap();
+        crate::projects::add(&projects, "Other", &duplicate_dir).unwrap();
+        assert!(
+            consultation_prepare_at(&projects, &agents_root, &nid1, "@Other/alice")
+                .unwrap_err()
+                .to_string()
+                .contains("Ambiguous project")
+        );
+        assert!(consultation_prepare_at(&projects, &agents_root, &nid1, "@agent:missing").is_err());
+        assert!(
+            consultation_prepare_at(&projects, &agents_root, &nid1, "alice")
+                .unwrap_err()
+                .to_string()
+                .contains("exact")
+        );
+        let result = communication_send(
+            &projects,
+            Some(nid1.clone()),
+            &format!("@session:{}", s2.id),
+            "hello",
+            true,
+            executable.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "accepted");
+        let prompt: Value =
+            serde_json::from_slice(&fs::read(state_dir.join("prompt.json")).unwrap()).unwrap();
+        assert_eq!(prompt["path"], format!("/api/session/{nid2}/prompt"));
+        assert_eq!(prompt["body"]["delivery"], "queue");
+        assert!(prompt["body"]["text"].as_str().unwrap().contains("alice"));
+        assert!(
+            prompt["body"]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("@session:{}", s1.id))
+        );
+        assert!(
+            prompt["body"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("reply_requested=false")
+        );
+        communication_send(
+            &projects,
+            Some(nid2.clone()),
+            &format!("@session:{}", s1.id),
+            "answer",
+            false,
+            executable.to_str().unwrap(),
+        )
+        .unwrap();
+        let reply: Value =
+            serde_json::from_slice(&fs::read(state_dir.join("prompt.json")).unwrap()).unwrap();
+        assert!(
+            reply["body"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("No reply was requested")
+        );
+        assert!(
+            communication_send(
+                &projects,
+                Some(nid1.clone()),
+                &format!("@session:{}", s1.id),
+                "hello",
+                false,
+                executable.to_str().unwrap(),
+            )
+            .is_err()
+        );
+        fs::write(&memory, "updated project memory").unwrap();
+        session_switch_agent_with_executable(
+            &projects,
+            &agents_root,
+            &s1.id,
+            Some("alice".into()),
+            &executable,
+        )
+        .unwrap();
+        let refreshed: Value =
+            serde_json::from_slice(&fs::read(state_dir.join(format!("{nid1}.json"))).unwrap())
+                .unwrap();
+        let instructions = refreshed[LODGE_INSTRUCTION_KEY].as_str().unwrap();
+        assert!(instructions.contains("updated project memory"));
+        assert!(!instructions.contains("original project memory"));
         let updated = session_switch_agent_with_executable(
             &projects,
             &agents_root,
@@ -2269,6 +3007,7 @@ os.execv("/bin/sleep", ["sleep", "60"])
         let legacy_id = "deadbeef01234567";
         let legacy = Session {
             id: legacy_id.into(),
+            alias: None,
             project_id: Some(project.id.clone()),
             workspace_id: Some(workspace.id.clone()),
             cwd: work_dir.canonicalize().unwrap(),

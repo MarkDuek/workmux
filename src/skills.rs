@@ -43,7 +43,38 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
         name: "workmux",
         content: include_str!("../skills/workmux/SKILL.md"),
     },
+    BundledSkill {
+        name: "lodge-memory",
+        content: include_str!("../skills/lodge-memory/SKILL.md"),
+    },
 ];
+
+/// Install the Lodge memory skill without replacing an existing user file.
+pub(crate) fn ensure_lodge_memory_skill() -> Result<()> {
+    use std::io::ErrorKind;
+    let config = crate::agent_setup::opencode::opencode_config_dir()
+        .context("Cannot determine OpenCode configuration directory")?;
+    let dir = config.join("skills/lodge-memory");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("SKILL.md");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => file.write_all(include_bytes!("../skills/lodge-memory/SKILL.md"))?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let current = include_str!("../skills/lodge-memory/SKILL.md");
+            let previous =
+                current.replace("dashboard Agents tab (`m`)", "dashboard Projects tab (`m`)");
+            if fs::read_to_string(&path)? == previous {
+                crate::util::write_atomic(&path, current.as_bytes())?;
+            }
+        }
+        Err(error) => return Err(error).with_context(|| format!("Installing {}", path.display())),
+    }
+    Ok(())
+}
 
 /// The instructions of bundled skill `name`, as an agent invoking it with
 /// `args` would read them: without frontmatter, `$ARGUMENTS` replaced.
@@ -421,7 +452,7 @@ mod tests {
 
     #[test]
     fn test_bundled_skills_not_empty() {
-        assert_eq!(BUNDLED_SKILLS.len(), 6);
+        assert_eq!(BUNDLED_SKILLS.len(), 7);
         for skill in BUNDLED_SKILLS {
             assert!(!skill.name.is_empty(), "skill name should not be empty");
             assert!(
@@ -641,15 +672,15 @@ mod tests {
         let base = tmp.path().join("command");
 
         let result = install_at(Layout::CommandFile, &base, "OpenCode").unwrap();
-        assert!(result.contains("6 installed"), "{result}");
+        assert!(result.contains("7 installed"), "{result}");
         let merge = std::fs::read_to_string(base.join("merge.md")).unwrap();
         assert_eq!(merge, BUNDLED_SKILLS[0].content);
 
         let result = install_at(Layout::CommandFile, &base, "OpenCode").unwrap();
-        assert!(result.contains("6 up to date"), "{result}");
+        assert!(result.contains("7 up to date"), "{result}");
 
         let result = remove_at(Layout::CommandFile, base.clone(), "OpenCode").unwrap();
-        assert!(result.contains("6 removed"), "{result}");
+        assert!(result.contains("7 removed"), "{result}");
         assert!(!base.exists());
     }
 
