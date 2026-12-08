@@ -17,6 +17,9 @@ pub enum AppEvent {
     Terminal(crossterm::event::Event),
     /// OpenCode profile/model metadata for local live panes.
     OpenCodeMetadata(super::opencode_metadata::Metadata),
+    /// Result of launching, switching, or reconciling a Lodge-managed session.
+    LodgeSessionResult(Result<String, String>),
+    Workspaces(String, Result<Vec<crate::workspaces::Workspace>, String>),
     /// Git status update for a worktree path
     GitStatus(PathBuf, GitStatus),
     /// GitHub status update for a repo root
@@ -66,6 +69,26 @@ pub enum DashboardTab {
     Worktrees,
     SavedAgents,
     SavedSkills,
+    Projects,
+}
+
+pub struct ProjectForm {
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+    pub step: u8,
+    pub error: Option<String>,
+    pub path_prefix: Option<String>,
+}
+
+pub struct WorkspaceView {
+    pub project: crate::projects::Project,
+    pub entries: Vec<crate::workspaces::Workspace>,
+    pub selected: usize,
+    pub loading: bool,
+    pub path_input: Option<String>,
+    pub pending_remove: Option<String>,
+    pub path_prefix: Option<String>,
 }
 
 pub struct NewAgent {
@@ -91,7 +114,8 @@ impl DashboardTab {
         match self {
             Self::Agents => Self::SavedAgents,
             Self::SavedAgents => Self::SavedSkills,
-            Self::SavedSkills => Self::Worktrees,
+            Self::SavedSkills => Self::Projects,
+            Self::Projects => Self::Worktrees,
             Self::Worktrees => Self::Agents,
         }
     }
@@ -106,8 +130,9 @@ mod tab_tests {
         let tab = DashboardTab::Agents;
         assert_eq!(tab.next(), DashboardTab::SavedAgents);
         assert_eq!(tab.next().next(), DashboardTab::SavedSkills);
-        assert_eq!(tab.next().next().next(), DashboardTab::Worktrees);
-        assert_eq!(tab.next().next().next().next(), tab);
+        assert_eq!(tab.next().next().next(), DashboardTab::Projects);
+        assert_eq!(tab.next().next().next().next(), DashboardTab::Worktrees);
+        assert_eq!(tab.next().next().next().next().next(), tab);
     }
 }
 
@@ -200,6 +225,157 @@ impl ProjectPicker {
             .filter(|(_, p)| p.name.to_lowercase().contains(&lower))
             .map(|(i, _)| i)
             .collect()
+    }
+}
+
+/// Purpose of the Lodge agent picker modal.
+#[derive(Debug, Clone)]
+pub enum AgentPickerPurpose {
+    Launch {
+        project_id: Option<String>,
+        workspace_id: Option<String>,
+        cwd: Option<PathBuf>,
+    },
+    Switch {
+        session_id: String,
+        current_agent: Option<String>,
+        needs_reconcile: bool,
+        sync_error: Option<String>,
+    },
+}
+
+/// An option shown in the Lodge agent picker modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentPickerChoice {
+    Reconcile,
+    None,
+    Agent(String),
+}
+
+impl AgentPickerChoice {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Reconcile => "Reconcile with OpenCode",
+            Self::None => "No saved agent",
+            Self::Agent(name) => name.as_str(),
+        }
+    }
+}
+
+/// State for the Lodge agent picker modal.
+pub struct AgentPicker {
+    pub purpose: AgentPickerPurpose,
+    pub choices: Vec<AgentPickerChoice>,
+    pub cursor: usize,
+    pub filter: String,
+}
+
+impl AgentPicker {
+    pub fn new(purpose: AgentPickerPurpose, agents: Vec<String>) -> Self {
+        let mut choices = Vec::new();
+        if matches!(
+            purpose,
+            AgentPickerPurpose::Switch {
+                needs_reconcile: true,
+                ..
+            }
+        ) {
+            choices.push(AgentPickerChoice::Reconcile);
+        }
+        choices.push(AgentPickerChoice::None);
+        choices.extend(agents.into_iter().map(AgentPickerChoice::Agent));
+        let cursor = match &purpose {
+            AgentPickerPurpose::Switch {
+                current_agent: Some(name),
+                needs_reconcile: false,
+                ..
+            } => choices
+                .iter()
+                .position(|c| matches!(c, AgentPickerChoice::Agent(n) if n == name))
+                .unwrap_or(0),
+            _ => 0,
+        };
+        Self {
+            purpose,
+            choices,
+            cursor,
+            filter: String::new(),
+        }
+    }
+
+    pub fn filtered(&self) -> Vec<usize> {
+        if self.filter.is_empty() {
+            return (0..self.choices.len()).collect();
+        }
+        let lower = self.filter.to_lowercase();
+        self.choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.label().to_lowercase().contains(&lower))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod agent_picker_tests {
+    use super::*;
+
+    #[test]
+    fn launch_picker_offers_no_saved_agent_and_filters() {
+        let mut picker = AgentPicker::new(
+            AgentPickerPurpose::Launch {
+                project_id: None,
+                workspace_id: None,
+                cwd: None,
+            },
+            vec!["alice".into(), "bob".into()],
+        );
+        assert_eq!(
+            picker.choices,
+            vec![
+                AgentPickerChoice::None,
+                AgentPickerChoice::Agent("alice".into()),
+                AgentPickerChoice::Agent("bob".into()),
+            ]
+        );
+        assert_eq!(picker.cursor, 0);
+        picker.filter = "bo".into();
+        assert_eq!(picker.filtered(), vec![2]);
+    }
+
+    #[test]
+    fn switch_picker_highlights_active_agent_and_shows_reconcile_when_unsynced() {
+        let synced = AgentPicker::new(
+            AgentPickerPurpose::Switch {
+                session_id: "0123456789abcdef".into(),
+                current_agent: Some("bob".into()),
+                needs_reconcile: false,
+                sync_error: None,
+            },
+            vec!["alice".into(), "bob".into()],
+        );
+        assert_eq!(synced.cursor, 2);
+        assert_eq!(
+            synced.choices,
+            vec![
+                AgentPickerChoice::None,
+                AgentPickerChoice::Agent("alice".into()),
+                AgentPickerChoice::Agent("bob".into()),
+            ]
+        );
+
+        let unsynced = AgentPicker::new(
+            AgentPickerPurpose::Switch {
+                session_id: "0123456789abcdef".into(),
+                current_agent: Some("bob".into()),
+                needs_reconcile: true,
+                sync_error: Some("partial".into()),
+            },
+            vec!["alice".into(), "bob".into()],
+        );
+        assert_eq!(unsynced.cursor, 0);
+        assert_eq!(unsynced.choices[0], AgentPickerChoice::Reconcile);
     }
 }
 

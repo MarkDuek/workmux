@@ -238,6 +238,7 @@ impl App {
 
     pub fn select_tab(&mut self, tab: DashboardTab) {
         if self.active_tab != tab {
+            self.workspace_view = None;
             self.saved_agent_index = 0;
             *self.saved_agent_table_state.offset_mut() = 0;
         }
@@ -403,7 +404,9 @@ impl App {
     /// (finds the worktree matching the selected agent's path).
     pub fn remove_selected_worktree(&mut self) {
         let worktree = match self.active_tab {
-            DashboardTab::SavedAgents | DashboardTab::SavedSkills => return,
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                return;
+            }
             DashboardTab::Worktrees => {
                 let Some(selected) = self.worktree_table_state.selected() else {
                     return;
@@ -821,7 +824,9 @@ impl App {
     pub fn show_base_branch_picker(&mut self) {
         // Resolve repo path, branch, and current base from whichever tab is active
         let (repo_path, worktree_branch, current_base) = match self.active_tab {
-            DashboardTab::SavedAgents | DashboardTab::SavedSkills => return,
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                return;
+            }
             DashboardTab::Worktrees => {
                 let Some(selected) = self.worktree_table_state.selected() else {
                     return;

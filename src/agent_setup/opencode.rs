@@ -52,6 +52,10 @@ enum OpenCodeVersion {
     V2,
 }
 
+pub(crate) fn is_v2_version(output: &str) -> bool {
+    parse_version(output) == Some(OpenCodeVersion::V2)
+}
+
 fn parse_version(output: &str) -> Option<OpenCodeVersion> {
     let version = output.split_whitespace().last()?.trim_start_matches('v');
     let (major, remainder) = version.split_once('.')?;

@@ -19,10 +19,34 @@ impl App {
     pub fn apply_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::Terminal(_) => {} // handled separately in main loop
+            AppEvent::Workspaces(project_id, result) => {
+                if let Some(view) = &mut self.workspace_view
+                    && view.project.id == project_id
+                {
+                    view.loading = false;
+                    match result {
+                        Ok(entries) => {
+                            view.entries = entries;
+                            view.selected = view.selected.min(view.entries.len().saturating_sub(1));
+                        }
+                        Err(error) => {
+                            self.status_message = Some((error, std::time::Instant::now()))
+                        }
+                    }
+                }
+            }
             AppEvent::OpenCodeMetadata(metadata) => {
                 self.opencode_metadata = metadata;
                 self.is_opencode_fetching
                     .store(false, std::sync::atomic::Ordering::Release);
+            }
+            AppEvent::LodgeSessionResult(result) => {
+                let message = match result {
+                    Ok(msg) => msg,
+                    Err(err) => err,
+                };
+                self.status_message = Some((message, std::time::Instant::now()));
+                self.refresh();
             }
             AppEvent::RemotePreview(pane_id, capture) => {
                 if let Some((_, running)) = &mut self.remote_preview_fetch {

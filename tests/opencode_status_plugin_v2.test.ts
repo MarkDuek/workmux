@@ -54,6 +54,8 @@ function snapshotClient(options: {
 
 const originalPath = process.env.PATH;
 const originalLog = process.env.WORKMUX_TEST_LOG;
+const originalState = process.env.XDG_STATE_HOME;
+const originalLodgeSession = process.env.WORKMUX_LODGE_SESSION_ID;
 const muxVariables = ['TMUX', 'TMUX_PANE', 'WEZTERM_PANE', 'ZELLIJ', 'ZELLIJ_PANE_ID', 'ZELLIJ_SESSION_NAME', 'KITTY_WINDOW_ID', 'WORKMUX_BACKEND'] as const;
 const originalMux = Object.fromEntries(muxVariables.map((name) => [name, process.env[name]]));
 let testDir: string;
@@ -140,7 +142,29 @@ afterEach(async () => {
   process.env.PATH = originalPath;
   if (originalLog === undefined) delete process.env.WORKMUX_TEST_LOG;
   else process.env.WORKMUX_TEST_LOG = originalLog;
+  if (originalState === undefined) delete process.env.XDG_STATE_HOME;
+  else process.env.XDG_STATE_HOME = originalState;
+  if (originalLodgeSession === undefined) delete process.env.WORKMUX_LODGE_SESSION_ID;
+  else process.env.WORKMUX_LODGE_SESSION_ID = originalLodgeSession;
   await rm(testDir, { recursive: true });
+});
+
+test('reports the visible session only for a Lodge-managed TUI', async () => {
+  process.env.XDG_STATE_HOME = testDir;
+  process.env.WORKMUX_LODGE_SESSION_ID = '0123456789abcdef';
+  const harness = await hydrationHarness();
+  const path = join(testDir, 'lodge', 'visible', '0123456789abcdef.json');
+  try {
+    const report = JSON.parse(await readFile(path, 'utf8'));
+    expect(report.sessionID).toBe('ours');
+    expect(report.rootID).toBe('ours');
+    expect(report.pane).toBe('%123');
+    harness.close();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(JSON.parse(await readFile(path, 'utf8')).sessionID).toBeNull();
+  } finally {
+    await harness.cleanup();
+  }
 });
 
 test('hydration reconciles pending requests after a busy event', async () => {

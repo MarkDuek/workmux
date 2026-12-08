@@ -18,6 +18,8 @@ struct Page {
 
 #[derive(Debug, Deserialize)]
 struct Session {
+    #[serde(default)]
+    id: Option<String>,
     title: Option<String>,
     agent: Option<String>,
     model: Option<Model>,
@@ -36,6 +38,7 @@ struct Location {
 
 #[derive(Debug)]
 pub struct SessionInfo {
+    id: Option<String>,
     title: String,
     pub agent: Option<String>,
     pub model: Option<String>,
@@ -64,15 +67,28 @@ pub fn harness(agent: &AgentPane) -> Option<String> {
 }
 
 pub fn for_pane<'a>(agent: &AgentPane, metadata: &'a Metadata) -> Option<&'a SessionInfo> {
+    for_pane_or_session(agent, metadata, None)
+}
+
+pub fn for_pane_or_session<'a>(
+    agent: &AgentPane,
+    metadata: &'a Metadata,
+    session_id: Option<&str>,
+) -> Option<&'a SessionInfo> {
     if agent.remote.is_some() || harness(agent).as_deref() != Some("OpenCode") {
         return None;
     }
+    let sessions = metadata.get(&agent.path)?;
+    if let Some(session_id) = session_id
+        && let Some(session) = sessions
+            .iter()
+            .find(|session| session.id.as_deref() == Some(session_id))
+    {
+        return Some(session);
+    }
     let title = strip_oc_title_prefix(agent.pane_title.as_deref()?).trim();
     let title = title.strip_prefix("... ").unwrap_or(title);
-    let mut matches = metadata
-        .get(&agent.path)?
-        .iter()
-        .filter(|session| session.title == title);
+    let mut matches = sessions.iter().filter(|session| session.title == title);
     let session = matches.next()?;
     matches.next().is_none().then_some(session)
 }
@@ -99,6 +115,7 @@ pub fn fetch(paths: Vec<PathBuf>) -> Metadata {
                     .filter(|session| session.location.directory == path)
                     .filter_map(|session| {
                         Some(SessionInfo {
+                            id: session.id,
                             title: session.title?,
                             agent: session.agent,
                             model: session.model.map(|model| model.id),
@@ -138,6 +155,7 @@ mod tests {
         let mut metadata = Metadata::from([(
             agent.path.clone(),
             vec![SessionInfo {
+                id: Some("ses_1".into()),
                 title: "Investigation".into(),
                 agent: Some("build".into()),
                 model: Some("gpt-6-sol".into()),
@@ -147,11 +165,14 @@ mod tests {
         assert_eq!(session.agent.as_deref(), Some("build"));
         assert_eq!(session.model.as_deref(), Some("gpt-6-sol"));
         metadata.get_mut(&agent.path).unwrap().push(SessionInfo {
+            id: Some("ses_2".into()),
             title: "Investigation".into(),
             agent: Some("plan".into()),
             model: None,
         });
         assert!(for_pane(&agent, &metadata).is_none());
+        let exact = for_pane_or_session(&agent, &metadata, Some("ses_2")).unwrap();
+        assert_eq!(exact.agent.as_deref(), Some("plan"));
     }
 
     #[test]

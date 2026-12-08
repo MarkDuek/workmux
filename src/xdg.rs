@@ -39,3 +39,8 @@ pub fn cache_dir() -> Result<PathBuf> {
 pub fn state_dir() -> Result<PathBuf> {
     Ok(base_dir("XDG_STATE_HOME", ".local/state")?.join("workmux"))
 }
+
+/// `$XDG_STATE_HOME/lodge` (default: `~/.local/state/lodge`).
+pub fn lodge_state_dir() -> Result<PathBuf> {
+    Ok(base_dir("XDG_STATE_HOME", ".local/state")?.join("lodge"))
+}

@@ -267,7 +267,87 @@ enum AgentHomeAction {
 }
 
 #[derive(Subcommand)]
+enum ProjectAction {
+    /// Register an existing directory.
+    Add {
+        name: String,
+        directory: std::path::PathBuf,
+    },
+    /// List registered projects.
+    List,
+    /// Change a project's name or root directory.
+    Edit {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        directory: Option<std::path::PathBuf>,
+    },
+    /// Unregister a project without deleting its files.
+    Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceAction {
+    /// Register or restore a directory, including outside the project.
+    Add {
+        project_id: String,
+        directory: PathBuf,
+    },
+    /// Discover worktrees and list registered workspaces.
+    List { project_id: String },
+    /// Unregister a workspace without deleting its directory.
+    Remove { project_id: String, id: String },
+    /// Set a project's default workspace.
+    Default { project_id: String, id: String },
+}
+
+#[derive(Subcommand)]
+enum DaemonAction {
+    /// Start the local daemon.
+    Start,
+    /// Stop the local daemon.
+    Stop,
+    /// Inspect the local daemon.
+    Status,
+    /// Send a JSON request on stdin.
+    Request,
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Select a project or current directory and start OpenCode.
+    New,
+    /// List daemon-managed sessions.
+    List,
+    /// Return to a running session.
+    Open { id: String },
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// Start or open daemon-managed sessions.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// Manage the local Lodge daemon.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    #[command(name = "_lodge-daemon", hide = true)]
+    LodgeDaemon,
+    /// Manage project workspaces.
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+    /// Manage registered project directories.
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
     /// Create or list persistent agent homes.
     Agents {
         #[command(subcommand)]
@@ -1133,6 +1213,113 @@ pub fn run() -> Result<()> {
     // prompt, or check for updates.
     let cli = match cli.command {
         Commands::Node(args) => return command::node::run(args),
+        Commands::LodgeDaemon => return crate::daemon::run(),
+        Commands::Session { action } => {
+            return match action {
+                SessionAction::New => crate::daemon::new_session(),
+                SessionAction::List => crate::daemon::list_sessions(),
+                SessionAction::Open { id } => crate::daemon::open_session(&id),
+            };
+        }
+        Commands::Daemon { action } => {
+            return match action {
+                DaemonAction::Start => crate::daemon::start(),
+                DaemonAction::Stop => crate::daemon::stop(),
+                DaemonAction::Status => crate::daemon::status(),
+                DaemonAction::Request => crate::daemon::request(),
+            };
+        }
+        Commands::Workspace { action } => {
+            let projects = crate::projects::root()?;
+            let root = crate::workspaces::root()?;
+            return match action {
+                WorkspaceAction::Add {
+                    project_id,
+                    directory,
+                } => {
+                    let workspace =
+                        crate::workspaces::add(&projects, &root, &project_id, &directory)?;
+                    println!("{}\t{}", workspace.id, workspace.path.display());
+                    Ok(())
+                }
+                WorkspaceAction::List { project_id } => {
+                    let project = crate::projects::list(&projects)?
+                        .into_iter()
+                        .find(|project| project.id == project_id)
+                        .ok_or_else(|| anyhow::anyhow!("Project not found: {project_id}"))?;
+                    for workspace in crate::workspaces::discover(&projects, &root, &project_id)? {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            workspace.id,
+                            workspace.path.display(),
+                            workspace.git_branch.as_deref().unwrap_or(""),
+                            if project.default_workspace.as_deref() == Some(&workspace.id) {
+                                "default"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    Ok(())
+                }
+                WorkspaceAction::Remove { project_id, id } => {
+                    crate::workspaces::remove(&projects, &root, &project_id, &id)
+                }
+                WorkspaceAction::Default { project_id, id } => {
+                    crate::workspaces::set_default(&projects, &root, &project_id, &id)
+                }
+            };
+        }
+        Commands::Project { action } => {
+            let root = crate::projects::root()?;
+            return match action {
+                ProjectAction::Add { name, directory } => {
+                    let project = crate::projects::add(&root, &name, &directory)?;
+                    println!(
+                        "{}\t{}\t{}",
+                        project.id,
+                        project.name,
+                        project.root.display()
+                    );
+                    Ok(())
+                }
+                ProjectAction::List => {
+                    for project in crate::projects::list(&root)? {
+                        println!(
+                            "{}\t{}\t{}",
+                            project.id,
+                            project.name,
+                            project.root.display()
+                        );
+                    }
+                    Ok(())
+                }
+                ProjectAction::Edit {
+                    id,
+                    name,
+                    directory,
+                } => {
+                    let old = crate::projects::list(&root)?
+                        .into_iter()
+                        .find(|project| project.id == id)
+                        .ok_or_else(|| anyhow::anyhow!("Project not found: {id}"))?;
+                    let project = crate::projects::edit(
+                        &root,
+                        &id,
+                        name.as_deref().unwrap_or(&old.name),
+                        directory.as_deref().unwrap_or(&old.root),
+                    )?;
+                    println!(
+                        "{}\t{}\t{}",
+                        project.id,
+                        project.name,
+                        project.root.display()
+                    );
+                    Ok(())
+                }
+                ProjectAction::Remove { id } => crate::projects::remove(&root, &id),
+            };
+        }
         Commands::Agents { action } => {
             let root = crate::agent_homes::root()?;
             return match action {
@@ -1560,6 +1747,12 @@ pub fn run() -> Result<()> {
         Commands::Remote(args) => command::remote::run(args),
         Commands::Node(_) => unreachable!("node is dispatched before config load"),
         Commands::Agents { .. } => unreachable!("agents is dispatched before config load"),
+        Commands::Project { .. } => unreachable!("project is dispatched before config load"),
+        Commands::Workspace { .. } => unreachable!("workspace is dispatched before config load"),
+        Commands::Session { .. } => unreachable!("session is dispatched before config load"),
+        Commands::Daemon { .. } | Commands::LodgeDaemon => {
+            unreachable!("daemon is dispatched before config load")
+        }
         Commands::SetWindowStatus { command } => command::set_window_status::run(command),
         Commands::RegisterAgent => command::set_window_status::register_agent(),
         Commands::SetBase { base } => command::set_base::run(&base),

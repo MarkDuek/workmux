@@ -79,6 +79,7 @@ pub enum Action {
     JumpToSelectedWorktree,
     ShowProjectPicker,
     ShowBaseBranchPicker,
+    ShowAgentPicker,
     AddWorktree,
 
     // Filter mode
@@ -118,7 +119,7 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
     }
     if matches!(
         app.active_tab,
-        DashboardTab::SavedAgents | DashboardTab::SavedSkills
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects
     ) {
         return match action {
             Action::SwitchTab => {
@@ -140,7 +141,9 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::Quit => {
             match app.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                    unreachable!()
+                }
                 DashboardTab::Agents => {
                     if !app.filter_text.is_empty() {
                         app.filter_text.clear();
@@ -312,6 +315,10 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
             app.show_base_branch_picker();
             false
         }
+        Action::ShowAgentPicker => {
+            app.show_agent_picker();
+            false
+        }
         Action::AddWorktree => {
             app.show_add_worktree();
             false
@@ -320,7 +327,9 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         // Filter mode (tab-aware)
         Action::EnterFilterMode => {
             match app.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                    unreachable!()
+                }
                 DashboardTab::Agents => app.filter_active = true,
                 DashboardTab::Worktrees => app.worktree_filter_active = true,
             }
@@ -328,7 +337,9 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::AcceptFilter => {
             match app.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                    unreachable!()
+                }
                 DashboardTab::Agents => app.filter_active = false,
                 DashboardTab::Worktrees => app.worktree_filter_active = false,
             }
@@ -336,7 +347,9 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::ClearFilter => {
             match app.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                    unreachable!()
+                }
                 DashboardTab::Agents => {
                     app.filter_active = false;
                     app.filter_text.clear();
@@ -353,7 +366,9 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::FilterAppendChar(c) => {
             match app.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                    unreachable!()
+                }
                 DashboardTab::Agents => {
                     app.filter_text.push(c);
                     app.apply_filters();
@@ -368,7 +383,9 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
         }
         Action::FilterDeleteChar => {
             match app.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                    unreachable!()
+                }
                 DashboardTab::Agents => {
                     app.filter_text.pop();
                     app.apply_filters();
@@ -572,6 +589,11 @@ fn palette_commands(ctx: Context, app: &App) -> Vec<PaletteCommand> {
                     label: "Change base branch",
                     key_hint: "b",
                     action: Action::ShowBaseBranchPicker,
+                },
+                PaletteCommand {
+                    label: "Switch Lodge agent",
+                    key_hint: "a",
+                    action: Action::ShowAgentPicker,
                 },
                 PaletteCommand {
                     label: "Open PR in browser",

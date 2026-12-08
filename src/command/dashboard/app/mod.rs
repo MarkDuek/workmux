@@ -45,6 +45,9 @@ pub struct App {
     pub agents: Vec<AgentPane>,
     pub new_agent: Option<NewAgent>,
     pub new_skill: Option<NewSkill>,
+    pub project_form: Option<ProjectForm>,
+    pub project_remove: Option<String>,
+    pub workspace_view: Option<WorkspaceView>,
     pub saved_agent_index: usize,
     pub saved_agent_table_state: TableState,
     pub editor_path: Option<PathBuf>,
@@ -52,6 +55,7 @@ pub struct App {
     all_agents: Vec<AgentPane>,
     /// Latest live pane snapshot from refresh(), used for backend-direct captures
     live_panes: HashMap<String, LivePaneInfo>,
+    pub(crate) session_info: HashMap<String, crate::daemon::DashboardSessionInfo>,
     opencode_metadata: opencode_metadata::Metadata,
     last_opencode_fetch: std::time::Instant,
     is_opencode_fetching: Arc<AtomicBool>,
@@ -160,6 +164,8 @@ pub struct App {
     pub pending_project_picker: Option<ProjectPicker>,
     /// Pending base branch picker state (shown in base picker modal)
     pub pending_base_picker: Option<BaseBranchPicker>,
+    /// Pending Lodge agent picker state (launch or switch)
+    pub pending_agent_picker: Option<AgentPicker>,
     /// Pending add-worktree modal state
     pub pending_add_worktree: Option<AddWorktreeState>,
     /// Active sweep progress overlay (blocks input while removing worktrees)
@@ -265,6 +271,10 @@ impl App {
             agents: Vec::new(),
             new_agent: None,
             new_skill: None,
+            project_form: None,
+            project_remove: None,
+            workspace_view: None,
+            session_info: HashMap::new(),
             saved_agent_index: 0,
             saved_agent_table_state: TableState::default(),
             editor_path: None,
@@ -330,6 +340,7 @@ impl App {
             pending_sweep: None,
             pending_project_picker: None,
             pending_base_picker: None,
+            pending_agent_picker: None,
             pending_add_worktree: None,
             worktree_project_override: None,
             is_worktree_fetching: Arc::new(AtomicBool::new(false)),
@@ -385,6 +396,24 @@ impl App {
         self.all_agents = match snapshot {
             Some((live_panes, boot_id)) => {
                 self.live_panes = live_panes;
+                self.session_info = if self.mux.name() == "tmux" {
+                    boot_id
+                        .as_deref()
+                        .and_then(|boot| {
+                            let socket = self.mux.resolve_instance_id().ok()?;
+                            let root = crate::projects::root().ok()?;
+                            crate::daemon::dashboard_sessions(
+                                &root,
+                                &socket,
+                                boot,
+                                &self.live_panes,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    HashMap::new()
+                };
                 StateStore::new()
                     .and_then(|store| {
                         store.load_all_reconciled_agents_from_snapshot(
@@ -398,6 +427,7 @@ impl App {
             }
             None => {
                 self.live_panes.clear();
+                self.session_info.clear();
                 Vec::new()
             }
         };
@@ -527,7 +557,9 @@ impl App {
     pub(crate) fn keymap_context(&self) -> Context {
         match &self.view_mode {
             ViewMode::Dashboard => match self.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => Context::DashboardNormal,
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                    Context::DashboardNormal
+                }
                 DashboardTab::Agents => {
                     if self.filter_active {
                         Context::DashboardFilter

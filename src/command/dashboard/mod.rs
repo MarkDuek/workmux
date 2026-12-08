@@ -32,6 +32,7 @@ mod diff_ops;
 mod keymap;
 mod layout;
 mod mouse;
+mod path_completion;
 mod scope;
 mod settings;
 mod sort;
@@ -69,6 +70,27 @@ use self::ui::ui;
 /// Determine the current keymap context based on app state.
 fn get_context(app: &App) -> Context {
     app.keymap_context()
+}
+
+fn refresh_workspaces(app: &mut App) {
+    let Some(view) = &mut app.workspace_view else {
+        return;
+    };
+    if view.loading {
+        return;
+    }
+    view.loading = true;
+    let id = view.project.id.clone();
+    let tx = app.event_tx.clone();
+    std::thread::spawn(move || {
+        let result = crate::projects::root()
+            .and_then(|projects| {
+                crate::workspaces::root()
+                    .and_then(|root| crate::workspaces::discover(&projects, &root, &id))
+            })
+            .map_err(|error| format!("{error:#}"));
+        let _ = tx.send(AppEvent::Workspaces(id, result));
+    });
 }
 
 fn enter_terminal(mut writer: impl io::Write) -> io::Result<()> {
@@ -355,6 +377,311 @@ fn handle_terminal_event(
         return;
     }
 
+    if app.pending_agent_picker.is_some() {
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            use crossterm::event::KeyCode;
+            match key.code {
+                KeyCode::Down => app.agent_picker_down(),
+                KeyCode::Up => app.agent_picker_up(),
+                KeyCode::Char('j')
+                    if !key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL)
+                        && app
+                            .pending_agent_picker
+                            .as_ref()
+                            .is_some_and(|p| p.filter.is_empty()) =>
+                {
+                    app.agent_picker_down()
+                }
+                KeyCode::Char('k')
+                    if !key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL)
+                        && app
+                            .pending_agent_picker
+                            .as_ref()
+                            .is_some_and(|p| p.filter.is_empty()) =>
+                {
+                    app.agent_picker_up()
+                }
+                KeyCode::Char('n')
+                    if key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    app.agent_picker_down()
+                }
+                KeyCode::Char('p')
+                    if key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    app.agent_picker_up()
+                }
+                KeyCode::Enter => app.confirm_agent_picker(),
+                KeyCode::Backspace => app.agent_picker_filter_delete(),
+                KeyCode::Esc => app.pending_agent_picker = None,
+                KeyCode::Char(c)
+                    if key.modifiers.is_empty()
+                        || key.modifiers == crossterm::event::KeyModifiers::SHIFT =>
+                {
+                    app.agent_picker_filter_append(c)
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    if app.workspace_view.is_some() {
+        if let Event::Paste(text) = &event {
+            if let Some(view) = &mut app.workspace_view
+                && let Some(input) = &mut view.path_input
+            {
+                input.push_str(text);
+                view.path_prefix = None;
+            }
+            return;
+        }
+        if let Event::Mouse(mouse) = event {
+            if app
+                .workspace_view
+                .as_ref()
+                .is_some_and(|view| view.path_input.is_none() && view.pending_remove.is_none())
+            {
+                handle_mouse_event(app, mouse);
+            }
+            return;
+        }
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            use crossterm::event::KeyCode;
+            let view = app.workspace_view.as_mut().unwrap();
+            if let Some(id) = view.pending_remove.take() {
+                if key.code == KeyCode::Char('y') {
+                    let result = crate::projects::root().and_then(|projects| {
+                        crate::workspaces::root().and_then(|root| {
+                            crate::workspaces::remove(&projects, &root, &view.project.id, &id)
+                        })
+                    });
+                    match result {
+                        Ok(()) => {
+                            if view.project.default_workspace.as_deref() == Some(&id) {
+                                view.project.default_workspace = None;
+                            }
+                            view.entries.retain(|entry| entry.id != id);
+                            view.selected = view.selected.min(view.entries.len().saturating_sub(1));
+                            app.status_message = Some((
+                                "Workspace unregistered; files were not deleted".into(),
+                                std::time::Instant::now(),
+                            ));
+                        }
+                        Err(error) => {
+                            app.status_message =
+                                Some((format!("{error:#}"), std::time::Instant::now()))
+                        }
+                    }
+                }
+            } else if let Some(input) = &mut view.path_input {
+                match key.code {
+                    KeyCode::Esc => view.path_input = None,
+                    KeyCode::Backspace => {
+                        input.pop();
+                        view.path_prefix = None;
+                    }
+                    KeyCode::Tab => path_completion::complete(input, &mut view.path_prefix),
+                    KeyCode::Char(c)
+                        if key.modifiers.is_empty()
+                            || key.modifiers == crossterm::event::KeyModifiers::SHIFT =>
+                    {
+                        input.push(c);
+                        view.path_prefix = None;
+                    }
+                    KeyCode::Enter => {
+                        let result = crate::projects::root().and_then(|projects| {
+                            crate::workspaces::root().and_then(|root| {
+                                crate::workspaces::add(
+                                    &projects,
+                                    &root,
+                                    &view.project.id,
+                                    std::path::Path::new(input),
+                                )
+                            })
+                        });
+                        match result {
+                            Ok(_) => {
+                                view.path_input = None;
+                                match crate::projects::root().and_then(|projects| {
+                                    crate::workspaces::root().and_then(|root| {
+                                        crate::workspaces::list(&projects, &root, &view.project.id)
+                                    })
+                                }) {
+                                    Ok(entries) => view.entries = entries,
+                                    Err(error) => {
+                                        app.status_message =
+                                            Some((format!("{error:#}"), std::time::Instant::now()))
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                app.status_message =
+                                    Some((format!("{error:#}"), std::time::Instant::now()))
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        app.workspace_view = None;
+                        *app.saved_agent_table_state.offset_mut() = 0;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        view.selected =
+                            (view.selected + 1).min(view.entries.len().saturating_sub(1))
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        view.selected = view.selected.saturating_sub(1)
+                    }
+                    KeyCode::Char('n') if !view.loading => {
+                        view.path_input = Some(String::new());
+                        view.path_prefix = None;
+                    }
+                    KeyCode::Char('d') if !view.loading => {
+                        view.pending_remove = view
+                            .entries
+                            .get(view.selected)
+                            .map(|entry| entry.id.clone())
+                    }
+                    KeyCode::Char('l') if !view.loading => {
+                        if let Some(entry) = view.entries.get(view.selected) {
+                            let project_id = Some(view.project.id.clone());
+                            let workspace_id = Some(entry.id.clone());
+                            app.open_agent_picker_for_launch(project_id, workspace_id, None);
+                        }
+                    }
+                    KeyCode::Enter if !view.loading => {
+                        if let Some(entry) = view.entries.get(view.selected) {
+                            let result = crate::projects::root().and_then(|projects| {
+                                crate::workspaces::root().and_then(|root| {
+                                    crate::workspaces::set_default(
+                                        &projects,
+                                        &root,
+                                        &view.project.id,
+                                        &entry.id,
+                                    )
+                                })
+                            });
+                            match result {
+                                Ok(()) => view.project.default_workspace = Some(entry.id.clone()),
+                                Err(error) => {
+                                    app.status_message =
+                                        Some((format!("{error:#}"), std::time::Instant::now()))
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('r') => refresh_workspaces(app),
+                    _ => {}
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(id) = &app.project_remove {
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            if key.code == crossterm::event::KeyCode::Char('y') {
+                let result =
+                    crate::projects::root().and_then(|root| crate::projects::remove(&root, id));
+                app.status_message = Some((
+                    match result {
+                        Ok(()) => "Project unregistered; files were not deleted".into(),
+                        Err(error) => format!("{error:#}"),
+                    },
+                    std::time::Instant::now(),
+                ));
+            }
+            app.project_remove = None;
+        }
+        return;
+    }
+
+    if let Some(form) = &mut app.project_form {
+        if let Event::Paste(text) = &event {
+            if form.step == 0 {
+                form.name.push_str(text);
+            } else {
+                form.path.push_str(text);
+                form.path_prefix = None;
+            }
+            form.error = None;
+            return;
+        }
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            use crossterm::event::KeyCode;
+            match key.code {
+                KeyCode::Esc => app.project_form = None,
+                KeyCode::Enter if form.step == 0 => form.step = 1,
+                KeyCode::Enter => {
+                    let result = crate::projects::root().and_then(|root| {
+                        let path = std::path::Path::new(&form.path);
+                        if let Some(id) = &form.id {
+                            crate::projects::edit(&root, id, &form.name, path)
+                        } else {
+                            crate::projects::add(&root, &form.name, path)
+                        }
+                    });
+                    match result {
+                        Ok(_) => {
+                            app.project_form = None;
+                            app.status_message =
+                                Some(("Project saved".into(), std::time::Instant::now()));
+                        }
+                        Err(error) => form.error = Some(format!("{error:#}")),
+                    }
+                }
+                KeyCode::Backspace => {
+                    if form.step == 0 {
+                        form.name.pop();
+                    } else {
+                        form.path.pop();
+                        form.path_prefix = None;
+                    }
+                    form.error = None;
+                }
+                KeyCode::BackTab => form.step = 0,
+                KeyCode::Tab if form.step == 1 => {
+                    path_completion::complete(&mut form.path, &mut form.path_prefix);
+                    form.error = None;
+                }
+                KeyCode::Char(c)
+                    if key.modifiers.is_empty()
+                        || key.modifiers == crossterm::event::KeyModifiers::SHIFT =>
+                {
+                    if form.step == 0 {
+                        form.name.push(c);
+                    } else {
+                        form.path.push(c);
+                        form.path_prefix = None;
+                    }
+                    form.error = None;
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
     if let Some(form) = &mut app.new_skill {
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
@@ -489,6 +816,105 @@ fn handle_terminal_event(
     let Event::Key(key) = event else { return };
     if key.kind != KeyEventKind::Press {
         return;
+    }
+
+    if app.active_tab == app::DashboardTab::Projects && key.modifiers.is_empty() {
+        use crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Char('n') => {
+                app.project_form = Some(app::ProjectForm {
+                    id: None,
+                    name: String::new(),
+                    path: String::new(),
+                    step: 0,
+                    error: None,
+                    path_prefix: None,
+                });
+                return;
+            }
+            KeyCode::Char('w') => {
+                match crate::projects::root().and_then(|root| crate::projects::list(&root)) {
+                    Ok(projects) => {
+                        if let Some(project) = projects.get(app.saved_agent_index) {
+                            app.workspace_view = Some(app::WorkspaceView {
+                                project: project.clone(),
+                                entries: Vec::new(),
+                                selected: 0,
+                                loading: false,
+                                path_input: None,
+                                pending_remove: None,
+                                path_prefix: None,
+                            });
+                            *app.saved_agent_table_state.offset_mut() = 0;
+                            refresh_workspaces(app);
+                        }
+                    }
+                    Err(error) => {
+                        app.status_message = Some((format!("{error:#}"), std::time::Instant::now()))
+                    }
+                }
+                return;
+            }
+            KeyCode::Char('l') => {
+                match crate::projects::root().and_then(|root| crate::projects::list(&root)) {
+                    Ok(projects) => {
+                        if let Some(project) = projects.get(app.saved_agent_index) {
+                            app.open_agent_picker_for_launch(Some(project.id.clone()), None, None);
+                        } else {
+                            app.status_message =
+                                Some(("Select a project first".into(), std::time::Instant::now()));
+                        }
+                    }
+                    Err(error) => {
+                        app.status_message =
+                            Some((format!("{error:#}"), std::time::Instant::now()));
+                    }
+                }
+                return;
+            }
+            KeyCode::Char('j')
+            | KeyCode::Down
+            | KeyCode::Char('k')
+            | KeyCode::Up
+            | KeyCode::Char('e')
+            | KeyCode::Enter
+            | KeyCode::Char('d') => {
+                match crate::projects::root().and_then(|root| crate::projects::list(&root)) {
+                    Ok(projects) => match key.code {
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            app.saved_agent_index =
+                                (app.saved_agent_index + 1).min(projects.len().saturating_sub(1));
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            app.saved_agent_index = app.saved_agent_index.saturating_sub(1);
+                        }
+                        KeyCode::Char('e') | KeyCode::Enter => {
+                            if let Some(project) = projects.get(app.saved_agent_index) {
+                                app.project_form = Some(app::ProjectForm {
+                                    id: Some(project.id.clone()),
+                                    name: project.name.clone(),
+                                    path: project.root.display().to_string(),
+                                    step: 0,
+                                    error: None,
+                                    path_prefix: None,
+                                });
+                            }
+                        }
+                        KeyCode::Char('d') => {
+                            app.project_remove = projects
+                                .get(app.saved_agent_index)
+                                .map(|project| project.id.clone());
+                        }
+                        _ => {}
+                    },
+                    Err(error) => {
+                        app.status_message = Some((format!("{error:#}"), std::time::Instant::now()))
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
     }
 
     if matches!(

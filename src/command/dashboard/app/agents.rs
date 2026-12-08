@@ -20,6 +20,39 @@ use super::super::spinner::SPINNER_FRAMES;
 use super::App;
 use crate::command::pane_history::pane_to_remember;
 
+fn project_name(
+    agent: &AgentPane,
+    sessions: &HashMap<String, crate::daemon::DashboardSessionInfo>,
+) -> String {
+    if agent.remote.is_none()
+        && let Some(info) = sessions.get(&agent.pane_id)
+    {
+        return info.project.clone();
+    }
+    agent::extract_project_name(&agent.path)
+}
+
+fn worktree_name(
+    agent: &AgentPane,
+    sessions: &HashMap<String, crate::daemon::DashboardSessionInfo>,
+    prefix: &str,
+) -> (String, bool) {
+    if agent.remote.is_none()
+        && let Some(info) = sessions.get(&agent.pane_id)
+    {
+        return (info.workspace.clone(), false);
+    }
+    let (name, is_main) =
+        agent::extract_worktree_name(&agent.session, &agent.window_name, prefix, &agent.path);
+    match &agent.remote {
+        Some(remote) => (
+            crate::remote::agents::label(&name, &remote.at.remote),
+            is_main,
+        ),
+        None => (name, is_main),
+    }
+}
+
 /// Selected agent pane target for multiplexer operations.
 pub(crate) struct PaneTarget {
     pub pane_id: String,
@@ -31,18 +64,220 @@ fn should_close_after_jump(mux_exits_on_jump: bool, close_on_jump: bool) -> bool
 }
 
 impl App {
-    pub(crate) fn agent_columns_metadata(&self, agent: &AgentPane) -> (String, String, String) {
+    pub(crate) fn agent_columns_metadata(
+        &self,
+        agent: &AgentPane,
+    ) -> (String, String, String, String) {
         let harness = super::opencode_metadata::harness(agent).unwrap_or_default();
-        let session = super::opencode_metadata::for_pane(agent, &self.opencode_metadata);
+        let lodge_info = (agent.remote.is_none())
+            .then(|| self.session_info.get(&agent.pane_id))
+            .flatten();
+        let native_session_id = lodge_info.and_then(|info| info.agent_session_id.as_deref());
+        let session = super::opencode_metadata::for_pane_or_session(
+            agent,
+            &self.opencode_metadata,
+            native_session_id,
+        );
         (
             harness,
             session
                 .and_then(|session| session.model.clone())
                 .unwrap_or_default(),
+            lodge_info
+                .map(|info| info.agent_label.clone())
+                .unwrap_or_default(),
             session
                 .and_then(|session| session.agent.clone())
                 .unwrap_or_default(),
         )
+    }
+
+    pub fn open_agent_picker_for_launch(
+        &mut self,
+        project_id: Option<String>,
+        workspace_id: Option<String>,
+        cwd: Option<PathBuf>,
+    ) {
+        let agents =
+            match crate::agent_homes::root().and_then(|root| crate::agent_homes::list(&root)) {
+                Ok(agents) => agents,
+                Err(error) => {
+                    self.status_message = Some((format!("{error:#}"), std::time::Instant::now()));
+                    return;
+                }
+            };
+        self.pending_agent_picker = Some(super::types::AgentPicker::new(
+            super::types::AgentPickerPurpose::Launch {
+                project_id,
+                workspace_id,
+                cwd,
+            },
+            agents,
+        ));
+    }
+
+    pub fn show_agent_picker(&mut self) {
+        let Some(selected) = self.table_state.selected() else {
+            return;
+        };
+        let Some(agent) = self.agents.get(selected) else {
+            return;
+        };
+        if agent.remote.is_some() {
+            self.status_message = Some((
+                "Cannot switch Lodge agent on a remote session".into(),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        // Re-read fresh Lodge session state before opening the picker so
+        // binding checks do not rely on a 2-second-old refresh snapshot.
+        let fresh_info = if self.mux.name() == "tmux" {
+            self.mux
+                .get_all_live_pane_info_with_boot_id(false)
+                .ok()
+                .and_then(|(live_panes, boot_id)| {
+                    let boot = boot_id?;
+                    let socket = self.mux.resolve_instance_id().ok()?;
+                    let root = crate::projects::root().ok()?;
+                    crate::daemon::dashboard_sessions(&root, &socket, &boot, &live_panes).ok()
+                })
+                .and_then(|mut map| map.remove(&agent.pane_id))
+        } else {
+            None
+        };
+        let info = fresh_info.or_else(|| self.session_info.get(&agent.pane_id).cloned());
+        let Some(info) = info else {
+            self.status_message = Some((
+                "Selected session is not daemon-managed by Lodge".into(),
+                std::time::Instant::now(),
+            ));
+            return;
+        };
+        if let Some(err) = info.binding_error {
+            self.status_message = Some((err, std::time::Instant::now()));
+            return;
+        }
+        let agents =
+            match crate::agent_homes::root().and_then(|root| crate::agent_homes::list(&root)) {
+                Ok(agents) => agents,
+                Err(error) => {
+                    self.status_message = Some((format!("{error:#}"), std::time::Instant::now()));
+                    return;
+                }
+            };
+        self.pending_agent_picker = Some(super::types::AgentPicker::new(
+            super::types::AgentPickerPurpose::Switch {
+                session_id: info.session_id,
+                current_agent: info.lodge_agent,
+                needs_reconcile: !info.is_synced,
+                sync_error: info.sync_error,
+            },
+            agents,
+        ));
+    }
+
+    pub fn agent_picker_down(&mut self) {
+        if let Some(ref mut picker) = self.pending_agent_picker {
+            let count = picker.filtered().len();
+            if count > 0 {
+                picker.cursor = (picker.cursor + 1).min(count - 1);
+            }
+        }
+    }
+
+    pub fn agent_picker_up(&mut self) {
+        if let Some(ref mut picker) = self.pending_agent_picker {
+            picker.cursor = picker.cursor.saturating_sub(1);
+        }
+    }
+
+    pub fn agent_picker_filter_append(&mut self, c: char) {
+        if let Some(ref mut picker) = self.pending_agent_picker {
+            picker.filter.push(c);
+            picker.cursor = 0;
+        }
+    }
+
+    pub fn agent_picker_filter_delete(&mut self) {
+        if let Some(ref mut picker) = self.pending_agent_picker {
+            picker.filter.pop();
+            picker.cursor = 0;
+        }
+    }
+
+    pub fn confirm_agent_picker(&mut self) {
+        let Some(picker) = self.pending_agent_picker.take() else {
+            return;
+        };
+        let filtered = picker.filtered();
+        let Some(&idx) = filtered.get(picker.cursor) else {
+            return;
+        };
+        let choice = picker.choices[idx].clone();
+        let tx = self.event_tx.clone();
+        match picker.purpose {
+            super::types::AgentPickerPurpose::Launch {
+                project_id,
+                workspace_id,
+                cwd,
+            } => {
+                if self.mux.name() != "tmux" || std::env::var_os("TMUX").is_none() {
+                    self.status_message = Some((
+                        "Session launch requires an active tmux client".into(),
+                        std::time::Instant::now(),
+                    ));
+                    return;
+                }
+                let mux = self.mux.clone();
+                let lodge_agent = match choice {
+                    super::types::AgentPickerChoice::Agent(name) => Some(name),
+                    _ => None,
+                };
+                self.status_message = Some((
+                    "Launching OpenCode session...".into(),
+                    std::time::Instant::now(),
+                ));
+                std::thread::spawn(move || {
+                    let result = crate::daemon::launch_session(
+                        mux.as_ref(),
+                        project_id,
+                        workspace_id,
+                        cwd,
+                        lodge_agent,
+                    )
+                    .map(|_| "OpenCode session launched; see Sessions tab".to_string())
+                    .map_err(|error| format!("{error:#}"));
+                    let _ = tx.send(super::types::AppEvent::LodgeSessionResult(result));
+                });
+            }
+            super::types::AgentPickerPurpose::Switch { session_id, .. } => {
+                self.status_message =
+                    Some(("Updating Lodge agent...".into(), std::time::Instant::now()));
+                std::thread::spawn(move || {
+                    let result = match choice {
+                        super::types::AgentPickerChoice::Reconcile => {
+                            crate::daemon::reconcile_session(&session_id).map(|val| {
+                                match val["lodge_agent"].as_str() {
+                                    Some(name) => format!("Reconciled Lodge agent: {name}"),
+                                    None => "Reconciled: no saved agent active".to_string(),
+                                }
+                            })
+                        }
+                        super::types::AgentPickerChoice::None => {
+                            crate::daemon::switch_session_agent(&session_id, None)
+                                .map(|_| "Removed Lodge agent".to_string())
+                        }
+                        super::types::AgentPickerChoice::Agent(name) => {
+                            crate::daemon::switch_session_agent(&session_id, Some(name.clone()))
+                                .map(|_| format!("Switched Lodge agent to {name}"))
+                        }
+                    }
+                    .map_err(|error| format!("{error:#}"));
+                    let _ = tx.send(super::types::AppEvent::LodgeSessionResult(result));
+                });
+            }
+        }
     }
 
     /// Apply name and stale filters to the cached agent list, sort, and restore selection.
@@ -55,17 +290,8 @@ impl App {
             let filter_lower = self.filter_text.to_lowercase();
             let window_prefix = self.config.window_prefix();
             self.agents.retain(|a| {
-                let project = Self::extract_project_name(a).to_lowercase();
-                let (worktree, _) = agent::extract_worktree_name(
-                    &a.session,
-                    &a.window_name,
-                    window_prefix,
-                    &a.path,
-                );
-                let worktree = match &a.remote {
-                    Some(remote) => crate::remote::agents::label(&worktree, &remote.at.remote),
-                    None => worktree,
-                };
+                let project = project_name(a, &self.session_info).to_lowercase();
+                let (worktree, _) = worktree_name(a, &self.session_info, window_prefix);
                 let worktree_lower = worktree.to_lowercase();
                 project.contains(&filter_lower) || worktree_lower.contains(&filter_lower)
             });
@@ -204,8 +430,9 @@ impl App {
             }
             SortMode::Project => {
                 // Sort by project name first, then by status priority within each project
+                let sessions = &self.session_info;
                 self.agents.sort_by_cached_key(|a| {
-                    (Self::extract_project_name(a), get_priority(a), pane_num(a))
+                    (project_name(a, sessions), get_priority(a), pane_num(a))
                 });
             }
             SortMode::Recency => {
@@ -581,23 +808,11 @@ impl App {
     /// Extract the worktree name from an agent.
     /// Returns (worktree_name, is_main) where is_main indicates if this is the main worktree.
     pub fn extract_worktree_name(&self, agent_pane: &AgentPane) -> (String, bool) {
-        let (name, is_main) = agent::extract_worktree_name(
-            &agent_pane.session,
-            &agent_pane.window_name,
-            self.config.window_prefix(),
-            &agent_pane.path,
-        );
-        match &agent_pane.remote {
-            Some(remote) => (
-                crate::remote::agents::label(&name, &remote.at.remote),
-                is_main,
-            ),
-            None => (name, is_main),
-        }
+        worktree_name(agent_pane, &self.session_info, self.config.window_prefix())
     }
 
-    pub fn extract_project_name(agent_pane: &AgentPane) -> String {
-        agent::extract_project_name(&agent_pane.path)
+    pub fn extract_project_name(&self, agent_pane: &AgentPane) -> String {
+        project_name(agent_pane, &self.session_info)
     }
 
     /// Get PR info for an agent by looking up its branch in PR statuses
@@ -665,7 +880,7 @@ impl App {
     /// Open a URL derived from the selected item's PR URL.
     fn open_pr_url(&mut self, make_url: impl FnOnce(&str) -> String) {
         let pr = match self.active_tab {
-            DashboardTab::SavedAgents | DashboardTab::SavedSkills => None,
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => None,
             DashboardTab::Agents => self
                 .table_state
                 .selected()

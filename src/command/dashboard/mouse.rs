@@ -130,7 +130,9 @@ fn open_row_context(app: &mut App, target: MouseTarget, column: u16, row: u16) -
         return false;
     };
     let (kind, commands) = match app.active_tab {
-        DashboardTab::SavedAgents | DashboardTab::SavedSkills => return false,
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+            return false;
+        }
         DashboardTab::Agents => {
             app.select_agent(index);
             (RowContextKind::Agent, agent_context_commands())
@@ -189,6 +191,11 @@ fn agent_context_commands() -> Vec<PaletteCommand> {
             action: Action::ShowBaseBranchPicker,
         },
         PaletteCommand {
+            label: "Switch Lodge agent",
+            key_hint: "a",
+            action: Action::ShowAgentPicker,
+        },
+        PaletteCommand {
             label: "Remove worktree",
             key_hint: "r",
             action: Action::RemoveSelectedWorktree,
@@ -224,6 +231,11 @@ fn worktree_context_commands() -> Vec<PaletteCommand> {
             action: Action::ShowBaseBranchPicker,
         },
         PaletteCommand {
+            label: "Switch Lodge agent",
+            key_hint: "a",
+            action: Action::ShowAgentPicker,
+        },
+        PaletteCommand {
             label: "Close mux window",
             key_hint: "c",
             action: Action::CloseSelectedWorktreeWindow,
@@ -246,6 +258,8 @@ fn has_modal(app: &App) -> bool {
         || app.pending_sweep.is_some()
         || app.pending_add_worktree.is_some()
         || app.pending_command_palette.is_some()
+        || app.project_form.is_some()
+        || app.project_remove.is_some()
 }
 
 fn activate_target(app: &mut App, target: MouseTarget) -> bool {
@@ -255,9 +269,15 @@ fn activate_target(app: &mut App, target: MouseTarget) -> bool {
             false
         }
         MouseTarget::Row(index) => {
+            if let Some(view) = &mut app.workspace_view {
+                if index < view.entries.len() && !view.loading {
+                    view.selected = index;
+                }
+                return false;
+            }
             if matches!(
                 app.active_tab,
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects
             ) {
                 app.saved_agent_index = index;
                 return false;
@@ -268,7 +288,7 @@ fn activate_target(app: &mut App, target: MouseTarget) -> bool {
             let double_click =
                 register_row_click(&mut app.last_mouse_row_click, id, Instant::now());
             match app.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => {}
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {}
                 DashboardTab::Agents => {
                     app.select_agent(index);
                     if double_click {
@@ -310,7 +330,7 @@ fn activate_target(app: &mut App, target: MouseTarget) -> bool {
 
 fn row_id(app: &App, index: usize) -> Option<MouseRowId> {
     match app.active_tab {
-        DashboardTab::SavedAgents | DashboardTab::SavedSkills => None,
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => None,
         DashboardTab::Agents => app
             .agents
             .get(index)
@@ -358,7 +378,7 @@ fn scroll_target(app: &mut App, target: MouseTarget, down: bool) -> bool {
         }
         MouseTarget::Row(_) | MouseTarget::None | MouseTarget::Tab(_) => {
             match app.active_tab {
-                DashboardTab::SavedAgents | DashboardTab::SavedSkills => {}
+                DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {}
                 DashboardTab::Agents => {
                     if let Some(index) =
                         scrolled_index(app.table_state.selected(), app.agents.len(), down)
@@ -421,7 +441,7 @@ fn dashboard_target_at(app: &App, column: u16, row: u16) -> MouseTarget {
     }
 
     let offset = match app.active_tab {
-        DashboardTab::SavedAgents | DashboardTab::SavedSkills => {
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
             app.saved_agent_table_state.offset()
         }
         DashboardTab::Agents => app.table_state.offset(),
@@ -434,6 +454,14 @@ fn dashboard_target_at(app: &App, column: u16, row: u16) -> MouseTarget {
         DashboardTab::SavedSkills => crate::agent_homes::root()
             .and_then(|root| crate::agent_homes::skills(&root))
             .map_or(0, |names| names.len()),
+        DashboardTab::Projects => app.workspace_view.as_ref().map_or_else(
+            || {
+                crate::projects::root()
+                    .and_then(|root| crate::projects::list(&root))
+                    .map_or(0, |projects| projects.len())
+            },
+            |view| view.entries.len(),
+        ),
         DashboardTab::Agents => app.agents.len(),
         DashboardTab::Worktrees => app.worktrees.len(),
     };
@@ -469,7 +497,10 @@ fn dashboard_surface_target(
         if (area.x + 22..area.x + 28).contains(&column) {
             return MouseTarget::Tab(DashboardTab::SavedSkills);
         }
-        if (area.x + 31..area.x + 40).contains(&column) {
+        if (area.x + 31..area.x + 39).contains(&column) {
+            return MouseTarget::Tab(DashboardTab::Projects);
+        }
+        if (area.x + 42..area.x + 51).contains(&column) {
             return MouseTarget::Tab(DashboardTab::Worktrees);
         }
     }
@@ -496,7 +527,7 @@ fn dashboard_surface_target(
 fn dashboard_footer_target(app: &App, column: u16) -> MouseTarget {
     if matches!(
         app.active_tab,
-        DashboardTab::SavedAgents | DashboardTab::SavedSkills
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects
     ) {
         return MouseTarget::None;
     }
@@ -534,7 +565,9 @@ fn dashboard_footer_target(app: &App, column: u16) -> MouseTarget {
 
     let footer = dashboard_outer_areas(app.terminal_area)[2];
     match app.active_tab {
-        DashboardTab::SavedAgents | DashboardTab::SavedSkills => MouseTarget::None,
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+            MouseTarget::None
+        }
         DashboardTab::Agents if remote_tip_may_show(app) => {
             agent_footer_target_with_tip(footer, agent_footer_items(app), column)
         }
@@ -895,6 +928,10 @@ mod tests {
         );
         assert_eq!(
             dashboard_surface_target(area, true, 40, DashboardLayout::Stacked, 7, 20, (32, 0)),
+            MouseTarget::Tab(DashboardTab::Projects)
+        );
+        assert_eq!(
+            dashboard_surface_target(area, true, 40, DashboardLayout::Stacked, 7, 20, (43, 0)),
             MouseTarget::Tab(DashboardTab::Worktrees)
         );
         assert_eq!(

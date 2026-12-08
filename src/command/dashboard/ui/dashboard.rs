@@ -61,6 +61,15 @@ fn render_tab_header(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(" \u{2502} ", pipe_style),
         Span::styled(
+            "Projects",
+            if app.active_tab == DashboardTab::Projects {
+                active_style
+            } else {
+                inactive_style
+            },
+        ),
+        Span::styled(" \u{2502} ", pipe_style),
+        Span::styled(
             "Worktrees",
             if app.active_tab == DashboardTab::Worktrees {
                 active_style
@@ -116,6 +125,141 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
 
     // Tab header
     render_tab_header(f, app, tab_area);
+
+    if app.active_tab == DashboardTab::Projects {
+        if let Some(view) = &app.workspace_view {
+            let rows = view.entries.iter().map(|workspace| {
+                Row::new(vec![
+                    if view.project.default_workspace.as_deref() == Some(&workspace.id) {
+                        "*"
+                    } else {
+                        ""
+                    }
+                    .to_string(),
+                    workspace.path.display().to_string(),
+                    workspace.git_branch.clone().unwrap_or_default(),
+                    workspace.id.clone(),
+                ])
+            });
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Length(1),
+                    Constraint::Percentage(60),
+                    Constraint::Percentage(20),
+                    Constraint::Percentage(20),
+                ],
+            )
+            .header(Row::new(vec![
+                "*".to_string(),
+                format!("Workspace · {}", view.project.name),
+                "Git branch".to_string(),
+                "ID".to_string(),
+            ]))
+            .row_highlight_style(Style::default().bg(app.palette.highlight_row_bg))
+            .highlight_symbol(selection_symbol(&app.palette));
+            app.saved_agent_table_state
+                .select((!view.entries.is_empty()).then_some(view.selected));
+            f.render_stateful_widget(table, table_area, &mut app.saved_agent_table_state);
+            if let Some(path) = &view.path_input {
+                let area = super::popup::centered_rect(f.area(), 72, 5);
+                let block =
+                    super::popup::popup_block(Some("Register or restore workspace"), &app.palette);
+                super::popup::render_popup(
+                    f,
+                    area,
+                    Paragraph::new(format!(
+                        "Directory: {path}_\nTab: complete   Enter: save   Esc: cancel"
+                    ))
+                    .block(block),
+                );
+            } else if view.pending_remove.is_some() {
+                let area = super::popup::centered_rect(f.area(), 65, 5);
+                let block = super::popup::popup_block(Some("Unregister workspace?"), &app.palette);
+                super::popup::render_popup(
+                    f,
+                    area,
+                    Paragraph::new("Files will not be deleted. Press y to confirm.").block(block),
+                );
+            }
+            let message = app.status_message.as_ref().map(|(message, _)| message.as_str()).unwrap_or(
+                if view.loading { "  Discovering worktrees…" } else { "  l: launch   Enter: set default   n: add/restore   d: unregister   r: rescan   Esc: projects" }
+            );
+            f.render_widget(Paragraph::new(message), footer_area);
+            return;
+        }
+        let projects = match crate::projects::root().and_then(|root| crate::projects::list(&root)) {
+            Ok(projects) => projects,
+            Err(error) => {
+                f.render_widget(
+                    Paragraph::new(format!("Could not read projects: {error:#}")),
+                    table_area,
+                );
+                return;
+            }
+        };
+        app.saved_agent_index = app.saved_agent_index.min(projects.len().saturating_sub(1));
+        let rows = projects.iter().map(|project| {
+            Row::new(vec![
+                project.name.clone(),
+                project.root.display().to_string(),
+                project.id.clone(),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Percentage(25),
+                Constraint::Percentage(55),
+                Constraint::Percentage(20),
+            ],
+        )
+        .header(Row::new(["Project", "Root", "ID"]))
+        .row_highlight_style(Style::default().bg(app.palette.highlight_row_bg))
+        .highlight_symbol(selection_symbol(&app.palette));
+        app.saved_agent_table_state
+            .select((!projects.is_empty()).then_some(app.saved_agent_index));
+        f.render_stateful_widget(table, table_area, &mut app.saved_agent_table_state);
+        if let Some(form) = &app.project_form {
+            let mut lines = vec![
+                Line::from(format!(
+                    "Name: {}{}",
+                    form.name,
+                    if form.step == 0 { "_" } else { "" }
+                )),
+                Line::from(format!(
+                    "Directory: {}{}",
+                    form.path,
+                    if form.step == 1 { "_" } else { "" }
+                )),
+            ];
+            if let Some(error) = &form.error {
+                lines.push(Line::from(error.as_str()));
+            }
+            let area = super::popup::centered_rect(f.area(), 72, lines.len() as u16 + 2);
+            let block = super::popup::popup_block(Some("Project"), &app.palette);
+            super::popup::render_popup(f, area, Paragraph::new(lines).block(block));
+        } else if app.project_remove.is_some() {
+            let area = super::popup::centered_rect(f.area(), 60, 5);
+            let block = super::popup::popup_block(Some("Unregister project?"), &app.palette);
+            super::popup::render_popup(
+                f,
+                area,
+                Paragraph::new("Files will not be deleted. Press y to confirm, Esc to cancel.")
+                    .block(block),
+            );
+        }
+        let message = if app.project_form.is_some() {
+            "  Tab: complete directory   Enter: next/save   Shift+Tab: previous   Esc: cancel"
+        } else {
+            app.status_message
+                .as_ref()
+                .map(|(message, _)| message.as_str())
+                .unwrap_or("  l: launch in root   w: workspaces   n: register   e/Enter: edit   d: unregister   Tab: switch   q: quit")
+        };
+        f.render_widget(Paragraph::new(message), footer_area);
+        return;
+    }
 
     if matches!(
         app.active_tab,
@@ -283,7 +427,7 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
                 ),
                 footer_cmd(
                     "Tab",
-                    if skills_tab { "Worktrees" } else { "Skills" },
+                    if skills_tab { "Projects" } else { "Skills" },
                     dimmed,
                     bold,
                 ),
@@ -298,7 +442,9 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
 
     // Table (agents or worktrees based on active tab)
     match app.active_tab {
-        DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+        DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+            unreachable!()
+        }
         DashboardTab::Agents => render_table(f, app, table_area),
         DashboardTab::Worktrees => render_worktree_table(f, app, table_area),
     }
@@ -306,7 +452,9 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
     // Preview (only for backends that support it)
     if let Some(preview) = preview_area {
         match app.active_tab {
-            DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                unreachable!()
+            }
             DashboardTab::Agents => render_preview(f, app, preview),
             DashboardTab::Worktrees => render_worktree_preview(f, app, preview),
         }
@@ -325,7 +473,9 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
         );
     } else {
         match app.active_tab {
-            DashboardTab::SavedAgents | DashboardTab::SavedSkills => unreachable!(),
+            DashboardTab::SavedAgents | DashboardTab::SavedSkills | DashboardTab::Projects => {
+                unreachable!()
+            }
             DashboardTab::Agents => {
                 if app.filter_active {
                     f.render_widget(render_footer_filter(app), footer_area);
@@ -357,6 +507,7 @@ struct AgentRowData {
     worktree_display: String,
     harness: String,
     model: String,
+    identity: String,
     agent: String,
     worktree_base: String,
     worktree_suffix: String,
@@ -380,6 +531,7 @@ struct AgentColumnWidths {
     worktree: u16,
     harness: u16,
     model: u16,
+    identity: u16,
     agent: u16,
     machine: u16,
     git: u16,
@@ -398,6 +550,7 @@ fn visible_columns(
     configured: &[AgentColumn],
     show_pr_column: bool,
     show_machine_column: bool,
+    show_identity_column: bool,
 ) -> Vec<AgentColumn> {
     let visible: Vec<AgentColumn> = configured
         .iter()
@@ -405,6 +558,7 @@ fn visible_columns(
         .filter(|column| match column {
             AgentColumn::Pr => show_pr_column,
             AgentColumn::Machine => show_machine_column,
+            AgentColumn::Identity => show_identity_column,
             _ => true,
         })
         .collect();
@@ -425,6 +579,7 @@ fn agent_cell(column: AgentColumn, row: &AgentRowData, palette: &ThemePalette) -
         AgentColumn::Project => Cell::from(row.project.clone()),
         AgentColumn::Harness => Cell::from(row.harness.clone()),
         AgentColumn::Model => Cell::from(row.model.clone()),
+        AgentColumn::Identity => Cell::from(row.identity.clone()),
         AgentColumn::Agent => Cell::from(row.agent.clone()),
         AgentColumn::Worktree => {
             let worktree_style = format::make_row_style(row.is_current, row.is_main, palette);
@@ -503,6 +658,7 @@ fn agent_column_constraints(
             AgentColumn::Worktree => Constraint::Length(widths.worktree), // auto-sized
             AgentColumn::Harness => Constraint::Length(widths.harness),
             AgentColumn::Model => Constraint::Length(widths.model),
+            AgentColumn::Identity => Constraint::Length(widths.identity),
             AgentColumn::Agent => Constraint::Length(widths.agent),
             AgentColumn::Machine => Constraint::Length(widths.machine), // auto-sized
             AgentColumn::Git => Constraint::Length(widths.git),         // auto-sized
@@ -545,6 +701,7 @@ fn build_agent_table(
             AgentColumn::Worktree => format::ResourceHeaderCell::Plain("Worktree"),
             AgentColumn::Harness => format::ResourceHeaderCell::Plain("Harness"),
             AgentColumn::Model => format::ResourceHeaderCell::Plain("Model"),
+            AgentColumn::Identity => format::ResourceHeaderCell::Plain("Identity"),
             AgentColumn::Agent => format::ResourceHeaderCell::Plain("Agent"),
             AgentColumn::Machine => format::ResourceHeaderCell::Plain("Machine"),
             AgentColumn::Git => format::ResourceHeaderCell::Git,
@@ -608,10 +765,16 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
     let show_check_counts = app.config.dashboard.show_check_counts();
     // Show the machine column when at least one listed agent is remote.
     let show_machine_column = app.agents.iter().any(|agent| agent.remote.is_some());
+    // Show the Lodge identity column when at least one listed agent is a daemon-managed session.
+    let show_identity_column = app
+        .agents
+        .iter()
+        .any(|agent| agent.remote.is_none() && app.session_info.contains_key(&agent.pane_id));
     let columns = visible_columns(
         &app.config.dashboard.agent_columns(),
         show_pr_column,
         show_machine_column,
+        show_identity_column,
     );
 
     // Group agents by (session, window_name) to detect multi-pane windows
@@ -658,9 +821,9 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
                 String::new()
             };
 
-            let project = App::extract_project_name(agent);
+            let project = app.extract_project_name(agent);
             let (worktree_name, is_main) = app.extract_worktree_name(agent);
-            let (harness, model, agent_profile) = app.agent_columns_metadata(agent);
+            let (harness, model, identity, agent_profile) = app.agent_columns_metadata(agent);
             // Check if this agent corresponds to the current working directory.
             // Try canonicalized comparison first (handles symlinks), fall back to direct comparison.
             let is_current = app.current_worktree.as_ref().is_some_and(|cwd| {
@@ -737,6 +900,7 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
                 worktree_display,
                 harness,
                 model,
+                identity,
                 agent: agent_profile,
                 worktree_base,
                 worktree_suffix,
@@ -776,6 +940,7 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
     let width_for = |values: Vec<String>, min, max| format::calc_column_width(&values, min, max, 1);
     let harness_width = width_for(row_data.iter().map(|r| r.harness.clone()).collect(), 7, 15);
     let model_width = width_for(row_data.iter().map(|r| r.model.clone()).collect(), 5, 22);
+    let identity_width = width_for(row_data.iter().map(|r| r.identity.clone()).collect(), 8, 20);
     let agent_width = width_for(row_data.iter().map(|r| r.agent.clone()).collect(), 5, 14);
 
     let machines: Vec<String> = row_data.iter().map(|r| r.machine.clone()).collect();
@@ -828,6 +993,7 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
         worktree: max_worktree_width,
         harness: harness_width,
         model: model_width,
+        identity: identity_width,
         agent: agent_width,
         machine: max_machine_width,
         git: max_git_width as u16,
@@ -1230,6 +1396,7 @@ mod tests {
             worktree_display: "wt".to_string(),
             harness: "OpenCode".to_string(),
             model: "gpt-6-sol".to_string(),
+            identity: "alice".to_string(),
             agent: "build".to_string(),
             worktree_base: "wt".to_string(),
             worktree_suffix: String::new(),
@@ -1259,6 +1426,7 @@ mod tests {
                 worktree: 9,
                 harness: 12,
                 model: 14,
+                identity: 9,
                 agent: 8,
                 machine: 8,
                 git: 6,
@@ -1389,6 +1557,7 @@ mod tests {
             worktree: 9,
             harness: 12,
             model: 14,
+            identity: 9,
             agent: 8,
             machine: 8,
             git: 6,
@@ -1466,7 +1635,7 @@ mod tests {
 
     /// Default columns while every agent is local and has GitHub status.
     fn local_default_columns() -> Vec<AgentColumn> {
-        visible_columns(&crate::config::DEFAULT_AGENT_COLUMNS, true, false)
+        visible_columns(&crate::config::DEFAULT_AGENT_COLUMNS, true, false, false)
     }
 
     #[test]
@@ -1492,9 +1661,20 @@ mod tests {
 
     #[test]
     fn metadata_columns_follow_configured_order() {
-        let columns = [AgentColumn::Agent, AgentColumn::Harness, AgentColumn::Model];
-        assert_eq!(render_line(&columns, 0), "Agent    Harness      Model");
-        assert_eq!(render_line(&columns, 1), "build    OpenCode     gpt-6-sol");
+        let columns = [
+            AgentColumn::Agent,
+            AgentColumn::Identity,
+            AgentColumn::Harness,
+            AgentColumn::Model,
+        ];
+        assert_eq!(
+            render_line(&columns, 0),
+            "Agent    Identity  Harness      Model"
+        );
+        assert_eq!(
+            render_line(&columns, 1),
+            "build    alice     OpenCode     gpt-6-sol"
+        );
     }
 
     #[test]
@@ -1548,7 +1728,7 @@ mod tests {
 
     #[test]
     fn agents_table_shows_machine_beside_worktree_by_default() {
-        let columns = visible_columns(&crate::config::DEFAULT_AGENT_COLUMNS, true, true);
+        let columns = visible_columns(&crate::config::DEFAULT_AGENT_COLUMNS, true, true, false);
         assert_eq!(
             render_line(&columns, 0),
             "#  Project  Worktree  Harness      Model          Agent    Machine  Git    PR    Status   Time       Title"
@@ -1562,11 +1742,16 @@ mod tests {
     #[test]
     fn pr_column_hidden_until_an_agent_has_github_status() {
         assert_eq!(
-            visible_columns(&[AgentColumn::Worktree, AgentColumn::Pr], false, true),
+            visible_columns(
+                &[AgentColumn::Worktree, AgentColumn::Pr],
+                false,
+                true,
+                false
+            ),
             vec![AgentColumn::Worktree]
         );
         assert_eq!(
-            visible_columns(&[AgentColumn::Worktree, AgentColumn::Pr], true, true),
+            visible_columns(&[AgentColumn::Worktree, AgentColumn::Pr], true, true, false),
             vec![AgentColumn::Worktree, AgentColumn::Pr]
         );
     }
@@ -1575,29 +1760,46 @@ mod tests {
     fn machine_column_hidden_until_an_agent_is_remote() {
         let configured = [AgentColumn::Worktree, AgentColumn::Machine];
         assert_eq!(
-            visible_columns(&configured, true, false),
+            visible_columns(&configured, true, false, false),
             vec![AgentColumn::Worktree]
         );
         assert_eq!(
-            visible_columns(&configured, true, true),
+            visible_columns(&configured, true, true, false),
             vec![AgentColumn::Worktree, AgentColumn::Machine]
         );
         // Leaving machine out of the configured list keeps it hidden.
         assert_eq!(
-            visible_columns(&[AgentColumn::Worktree], true, true),
+            visible_columns(&[AgentColumn::Worktree], true, true, false),
             vec![AgentColumn::Worktree]
+        );
+    }
+
+    #[test]
+    fn identity_column_hidden_until_a_lodge_session_exists() {
+        let configured = [AgentColumn::Identity, AgentColumn::Agent];
+        assert_eq!(
+            visible_columns(&configured, false, false, false),
+            vec![AgentColumn::Agent]
+        );
+        assert_eq!(
+            visible_columns(&configured, false, false, true),
+            vec![AgentColumn::Identity, AgentColumn::Agent]
         );
     }
 
     #[test]
     fn hiding_conditional_columns_never_empties_the_table() {
         assert_eq!(
-            visible_columns(&[AgentColumn::Pr], false, false),
+            visible_columns(&[AgentColumn::Pr], false, false, false),
             vec![AgentColumn::Pr]
         );
         assert_eq!(
-            visible_columns(&[AgentColumn::Machine], false, false),
+            visible_columns(&[AgentColumn::Machine], false, false, false),
             vec![AgentColumn::Machine]
+        );
+        assert_eq!(
+            visible_columns(&[AgentColumn::Identity], false, false, false),
+            vec![AgentColumn::Identity]
         );
     }
 }

@@ -467,6 +467,98 @@ pub fn render_base_picker(f: &mut Frame, app: &App) {
     render_popup(f, popup_area, paragraph);
 }
 
+/// Render the Lodge agent picker modal (for session launch or switching).
+pub fn render_agent_picker(f: &mut Frame, app: &App) {
+    use super::super::app::{AgentPickerChoice, AgentPickerPurpose};
+
+    let Some(ref picker) = app.pending_agent_picker else {
+        return;
+    };
+    let palette = &app.palette;
+    let filtered = picker.filtered();
+
+    let mut lines: Vec<Line> = Vec::new();
+    if let AgentPickerPurpose::Switch {
+        sync_error: Some(err),
+        ..
+    } = &picker.purpose
+    {
+        lines.push(Line::from(Span::styled(
+            format!(" Sync issue: {err}"),
+            Style::default().fg(palette.danger),
+        )));
+    }
+    if !picker.filter.is_empty() {
+        lines.push(render_filter_line(&picker.filter, palette));
+    }
+    lines.push(Line::from(""));
+
+    if filtered.is_empty() {
+        lines.push(render_empty_state(" No matching agents.", palette));
+    } else {
+        let max_visible = 12usize;
+        let (start, end) = scroll_window(picker.cursor, filtered.len(), max_visible);
+        for (fi, &idx) in filtered.iter().enumerate().take(end).skip(start) {
+            let choice = &picker.choices[idx];
+            let cursor = if fi == picker.cursor { "> " } else { "  " };
+            let is_current = match (&picker.purpose, choice) {
+                (
+                    AgentPickerPurpose::Switch {
+                        current_agent: Some(name),
+                        needs_reconcile: false,
+                        ..
+                    },
+                    AgentPickerChoice::Agent(choice_name),
+                ) => name == choice_name,
+                (
+                    AgentPickerPurpose::Switch {
+                        current_agent: None,
+                        needs_reconcile: false,
+                        ..
+                    },
+                    AgentPickerChoice::None,
+                ) => true,
+                _ => false,
+            };
+            let style = if is_current {
+                Style::default().fg(palette.accent)
+            } else {
+                Style::default().fg(palette.text)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(cursor, Style::default().fg(palette.text)),
+                Span::styled(choice.label().to_string(), style),
+            ]));
+        }
+    }
+
+    lines.push(Line::from(""));
+    let confirm_label = match picker.purpose {
+        AgentPickerPurpose::Launch { .. } => " launch  ",
+        AgentPickerPurpose::Switch { .. } => " apply  ",
+    };
+    lines.push(render_modal_footer_row(
+        palette,
+        &[("Enter", confirm_label), ("Esc", " cancel")],
+    ));
+
+    let title = match picker.purpose {
+        AgentPickerPurpose::Launch { .. } => "Select Agent for Session",
+        AgentPickerPurpose::Switch { .. } => "Switch Lodge Agent",
+    };
+    let height = (lines.len() as u16 + 2).min(f.area().height);
+    let content_width = picker
+        .choices
+        .iter()
+        .map(|c| 2 + c.label().len())
+        .max()
+        .unwrap_or(24);
+    let width = (content_width as u16 + 6).clamp(40, 64);
+    let area = centered_rect(f.area(), width, height);
+    let paragraph = Paragraph::new(Text::from(lines)).block(popup_block(Some(title), palette));
+    render_popup(f, area, paragraph);
+}
+
 /// Render the project picker modal.
 pub fn render_project_picker(f: &mut Frame, app: &App) {
     let Some(ref picker) = app.pending_project_picker else {

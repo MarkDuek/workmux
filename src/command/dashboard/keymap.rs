@@ -66,6 +66,7 @@ fn dashboard_normal_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('/') => Some(Action::EnterFilterMode),
         KeyCode::Char('o') => Some(Action::OpenPr),
         KeyCode::Char('O') => Some(Action::OpenPrChecks),
+        KeyCode::Char('a') => Some(Action::ShowAgentPicker),
         KeyCode::Char('b') => Some(Action::ShowBaseBranchPicker),
         // Act only while the remote servers footer tip is on screen.
         KeyCode::Char('g') => Some(Action::OpenRemoteGuide),
@@ -225,6 +226,7 @@ pub fn help_rows(ctx: Context, exit_key: InputExitKey) -> Vec<(String, &'static 
             ("d", "View diff"),
             ("c", "Commit changes"),
             ("m", "Merge branch"),
+            ("a", "Switch Lodge agent"),
             ("b", "Change base branch"),
             ("o", "Open PR in browser"),
             ("O", "Open PR checks in browser"),

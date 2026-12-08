@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { Plugin } from '@opencode/plugin/tui';
 import { applyEvent, isActive, sessionState, windowStatus, type SessionEvent, type SessionState, type WindowStatus } from './status';
 
@@ -64,6 +67,32 @@ export default Plugin.define({
     const families = new Map<string, Family>();
     const deleted = new Set<string>();
     let visibleRoot: string | undefined;
+    const lodgeID = process.env.WORKMUX_LODGE_SESSION_ID;
+    const stateHome = process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
+    const visibleDir = lodgeID && /^[0-9a-f]{16}$/.test(lodgeID) && isAbsolute(stateHome)
+      ? join(stateHome, 'lodge', 'visible') : undefined;
+    let visibleReport = '';
+    let visibleReportedAt = 0;
+
+    function reportVisible(sessionID?: string, rootID?: string) {
+      if (!visibleDir || !lodgeID) return;
+      const identity = JSON.stringify([sessionID ?? null, rootID ?? null]);
+      if (identity === visibleReport && Date.now() - visibleReportedAt < 1000) return;
+      try {
+        mkdirSync(visibleDir, { recursive: true, mode: 0o700 });
+        const target = join(visibleDir, `${lodgeID}.json`);
+        const temporary = `${target}.${process.pid}.tmp`;
+        writeFileSync(temporary, JSON.stringify({
+          sessionID: sessionID ?? null, rootID: rootID ?? null,
+          pane: process.env.TMUX_PANE ?? null, pid: process.pid, time: Date.now(),
+        }), { mode: 0o600 });
+        renameSync(temporary, target);
+        visibleReport = identity;
+        visibleReportedAt = Date.now();
+      } catch (error) {
+        console.warn('[workmux.status] could not report visible session', error);
+      }
+    }
 
     function publish() {
       for (const [root, family] of families) {
@@ -224,6 +253,7 @@ export default Plugin.define({
       const sessionID = route.type === 'session' ? route.sessionID : undefined;
       visibleRoot = sessionID && !deleted.has(sessionID) ? ctx.data.session.root(sessionID) : undefined;
       if (visibleRoot && deleted.has(visibleRoot)) visibleRoot = undefined;
+      reportVisible(sessionID, visibleRoot);
       if (visibleRoot) {
         for (const [root, family] of families) {
           if (root !== visibleRoot && ctx.data.session.root(root) === visibleRoot) moveFamily(root, visibleRoot, family);
@@ -304,6 +334,7 @@ export default Plugin.define({
     return () => {
       closed = true;
       clearInterval(timer);
+      reportVisible();
       stop();
       families.clear();
     };

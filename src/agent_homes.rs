@@ -60,12 +60,7 @@ pub fn create_skill(root: &Path, name: &str, description: &str) -> Result<PathBu
     Ok(path)
 }
 
-pub fn create_with_skills(
-    root: &Path,
-    name: &str,
-    role: &str,
-    selected: &[String],
-) -> Result<PathBuf> {
+pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
         || !name
             .bytes()
@@ -79,6 +74,31 @@ pub fn create_with_skills(
     if name == "skills" {
         bail!("The name 'skills' is reserved for the shared skill library");
     }
+    Ok(())
+}
+
+pub fn read_identity(root: &Path, name: &str) -> Result<String> {
+    validate_name(name)?;
+    let path = root.join(name).join("identity.md");
+    let content = fs::read_to_string(&path).with_context(|| {
+        format!(
+            "Could not read agent '{name}' identity at {}",
+            path.display()
+        )
+    })?;
+    if content.trim().is_empty() {
+        bail!("Agent '{name}' has an empty identity.md");
+    }
+    Ok(content)
+}
+
+pub fn create_with_skills(
+    root: &Path,
+    name: &str,
+    role: &str,
+    selected: &[String],
+) -> Result<PathBuf> {
+    validate_name(name)?;
     let available = skills(root)?;
     if selected.iter().any(|skill| !available.contains(skill)) {
         bail!("A selected skill is no longer available");
@@ -175,5 +195,21 @@ mod tests {
         );
         assert!(create_skill(root, "review", "different").is_err());
         assert_eq!(skills(root).unwrap(), ["review"]);
+    }
+
+    #[test]
+    fn reads_and_validates_agent_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(read_identity(root, "../escape").is_err());
+        assert!(read_identity(root, "skills").is_err());
+        assert!(read_identity(root, "missing").is_err());
+
+        create_with_skills(root, "alice", "Security reviewer", &[]).unwrap();
+        let content = read_identity(root, "alice").unwrap();
+        assert!(content.contains("Security reviewer"));
+
+        fs::write(root.join("alice/identity.md"), "  \n ").unwrap();
+        assert!(read_identity(root, "alice").is_err());
     }
 }

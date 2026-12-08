@@ -268,7 +268,7 @@ pub struct DashboardConfig {
 
     /// Columns of the agents table, in display order. Columns left out of the
     /// list are not rendered.
-    /// Default: number, project, worktree, harness, model, agent, machine, git, pr, status, time, title.
+    /// Default: number, project, worktree, harness, model, identity, agent, machine, git, pr, status, time, title.
     pub agent_columns: Option<Vec<AgentColumn>>,
 
     /// Columns of the worktree table, in display order. Omit a column to hide it.
@@ -311,6 +311,8 @@ pub enum AgentColumn {
     Harness,
     /// Model selected for the live session, when known.
     Model,
+    /// Lodge-managed persistent agent identity, when bound.
+    Identity,
     /// Harness-native profile selected for the live session (e.g. build or plan).
     Agent,
     /// Remote the agent runs on, or `local`. Rendered only while at least one
@@ -338,12 +340,13 @@ pub enum AgentColumn {
 }
 
 /// Columns used when the config does not set `dashboard.agent_columns`.
-pub const DEFAULT_AGENT_COLUMNS: [AgentColumn; 12] = [
+pub const DEFAULT_AGENT_COLUMNS: [AgentColumn; 13] = [
     AgentColumn::Number,
     AgentColumn::Project,
     AgentColumn::Worktree,
     AgentColumn::Harness,
     AgentColumn::Model,
+    AgentColumn::Identity,
     AgentColumn::Agent,
     AgentColumn::Machine,
     AgentColumn::Git,
@@ -4307,6 +4310,7 @@ mod tests {
                 AgentColumn::Worktree,
                 AgentColumn::Harness,
                 AgentColumn::Model,
+                AgentColumn::Identity,
                 AgentColumn::Agent,
                 AgentColumn::Machine,
                 AgentColumn::Git,
